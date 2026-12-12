@@ -1,0 +1,74 @@
+name: Review smart-bookmarks
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Open smart-bookmarks PR number
+        required: true
+        type: string
+      head_sha:
+        description: Full GitHub PR head SHA
+        required: true
+        type: string
+permissions: {}
+jobs:
+  submit:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, pr-review]
+    timeout-minutes: 5
+    steps:
+      - name: Submit the reviewed commit to the private agent
+        shell: bash
+        env:
+          NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          AGENT_URL: ${{ vars.AGENT_URL || 'http://127.0.0.1:8000' }}
+          AGENT_SHARED_SECRET: ${{ secrets.AGENT_SHARED_SECRET }}
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, hmac, json, os, re, time, urllib.error, urllib.request, uuid
+          from urllib.parse import urlsplit
+
+          number, sha = os.environ["NUMBER"], os.environ["HEAD_SHA"]
+          if not re.fullmatch(r"[1-9][0-9]{0,8}", number) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+              raise SystemExit("Expected a PR number and a full lowercase Git SHA")
+          secret = os.environ["AGENT_SHARED_SECRET"].encode()
+          if len(secret) < 32:
+              raise SystemExit("Configure AGENT_SHARED_SECRET on the private repository")
+          origin = os.environ["AGENT_URL"].rstrip("/")
+          parsed = urlsplit(origin)
+          if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+              or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment):
+              raise SystemExit("AGENT_URL must be an HTTP(S) origin")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+          target = "/v1/events"
+          repo = "maddyrucos/smart-bookmarks"
+          body = json.dumps(dict(repository=repo, pr_number=int(number), head_sha=sha),
+                            separators=(",", ":")).encode()
+          delivery = uuid.uuid4().hex
+          expected = hashlib.sha256(f"{repo}:{number}:{sha}".encode()).hexdigest()[:32]
+          for attempt in range(3):
+              stamp = str(int(time.time()))
+              message = f"{stamp}\n{delivery}\nPOST\n{target}\n".encode() + body
+              signature = hmac.new(secret, message, hashlib.sha256).hexdigest()
+              request = urllib.request.Request(origin + target, data=body, headers={
+                  "Content-Type": "application/json", "X-Agent-Timestamp": stamp,
+                  "X-GitHub-Delivery": delivery, "X-Hub-Signature-256": "sha256=" + signature,
+              })
+              try:
+                  with client.open(request, timeout=20) as response:
+                      if response.status != 202 or json.loads(response.read(16384))["run_id"] != expected:
+                          raise SystemExit("Agent did not acknowledge the expected run")
+                  print(f"Agent accepted PR #{number} at {sha} (run {expected})")
+                  break
+              except urllib.error.HTTPError as error:
+                  if error.code not in {429, 502, 503, 504} or attempt == 2:
+                      raise SystemExit(f"Agent returned HTTP {error.code}")
+              except (urllib.error.URLError, TimeoutError):
+                  if attempt == 2:
+                      raise SystemExit("Agent unreachable from this runner")
+              time.sleep(2 ** attempt)
+          PY
