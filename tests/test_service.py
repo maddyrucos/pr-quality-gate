@@ -1,0 +1,531 @@
+"""HTTP and durable-worker acceptance tests without GitHub, Docker, or repository execution."""
+
+import asyncio
+import hashlib
+import json
+import time
+from contextlib import asynccontextmanager
+
+import httpx
+import pytest
+
+from pr_review.app import create_app
+from pr_review.auth import sign
+from pr_review.config import Settings
+from pr_review.github import GitHubError, StaleHeadError
+from pr_review.models import (
+    ChangedFile,
+    CheckResult,
+    CoverageResult,
+    Decision,
+    Event,
+    IntentResult,
+    PRContext,
+    ReviewDecision,
+    ReviewResult,
+)
+from pr_review.redaction import Redactor
+from pr_review.sandbox import SandboxError
+from pr_review.store import QueueFull, ReplayError, Store
+
+SECRET = "integration-only-shared-key-0123456789"
+HEAD = "b" * 40
+NEW_HEAD = "c" * 40
+
+
+def make_context(head=HEAD, number=7):
+    return PRContext(
+        repository="org/repo",
+        pr_number=number,
+        base_sha="a" * 40,
+        head_sha=head,
+        merge_base_sha="a" * 40,
+        title="Add widget",
+        body="Description: Add a widget.\nSpec: Return the widget value.\n"
+        "Change Type: new_functionality",
+        files=[
+            ChangedFile(
+                path="src/widget.py",
+                status="added",
+                after="def widget():\n    return 1\n",
+                added_lines=[1, 2],
+            ),
+            ChangedFile(
+                path="tests/test_widget.py",
+                status="added",
+                after="from src.widget import widget\ndef test_widget():\n    assert widget() == 1\n",
+            ),
+        ],
+        config_files={"pytest.ini": "[pytest]\ntestpaths=tests"},
+    )
+
+
+def event(head=HEAD, number=7):
+    return Event(repository="org/repo", pr_number=number, head_sha=head)
+
+
+def headers(body=b"", *, target="/v1/events", method="POST", delivery="delivery_1", stamp=None):
+    timestamp = str(int(time.time())) if stamp is None else str(stamp)
+    return {
+        "content-type": "application/json",
+        "x-agent-timestamp": timestamp,
+        "x-github-delivery": delivery,
+        "x-hub-signature-256": sign(SECRET, timestamp, delivery, method, target, body),
+    }
+
+
+async def submit(client, *, head=HEAD, number=7, delivery="delivery_1"):
+    body = event(head, number).model_dump_json().encode()
+    return await client.post("/v1/events", content=body, headers=headers(body, delivery=delivery))
+
+
+class FakeGitHub:
+    def __init__(self):
+        self.head = HEAD
+        self.fetches = []
+        self.attempted_publications = []
+        self.publications = []
+        self.fail_publications = 0
+        self.secret_in_context = False
+        self.auth_error = False
+
+    async def current_head(self, repository, number):
+        if self.auth_error:
+            raise GitHubError("Authentication failed")
+        return self.head
+
+    async def fetch_context(self, repository, number, expected):
+        self.fetches.append(expected)
+        if expected != self.head:
+            raise StaleHeadError("Authoritative head changed")
+        context = make_context(expected, number)
+        if self.secret_in_context:
+            context.body += "\nOperational note: " + SECRET
+        return context
+
+    async def publish(self, run_id, context, decision):
+        if context.head_sha != self.head:
+            raise StaleHeadError("Publication refused for stale head")
+        self.attempted_publications.append((run_id, context.head_sha, decision.model_dump()))
+        if self.fail_publications:
+            self.fail_publications -= 1
+            raise GitHubError("Transient publication failure")
+        self.publications.append((run_id, context.head_sha, decision.model_dump()))
+        return {"check_run_id": 100, "comment_id": 200}
+
+
+class FakeSandbox:
+    def __init__(self):
+        self.hold_heads = set()
+        self.entered = {HEAD: asyncio.Event(), NEW_HEAD: asyncio.Event()}
+        self.release = asyncio.Event()
+        self.cancelled = []
+        self.fail = False
+
+    async def check_syntax(self, context):
+        self.entered[context.head_sha].set()
+        if context.head_sha in self.hold_heads:
+            await self.release.wait()
+        if self.fail:
+            raise SandboxError("Sandbox unavailable: " + SECRET)
+        return CheckResult(ok=True, output="All changed source parsed")
+
+    async def run_tests(self, context, commands, *, full):
+        return CheckResult(
+            ok=True,
+            output="2 tests passed",
+            runtime_seconds=0.1,
+            artifacts=["https://artifacts.internal/tests.txt"],
+        )
+
+    async def coverage(self, context):
+        return CoverageResult(available=False, note="Coverage tool absent")
+
+    async def cancel(self, run_id):
+        self.cancelled.append(run_id)
+
+
+class FakeLLM:
+    def __init__(self):
+        self.history = [{"prompt": "Review safely", "response": "Credential " + SECRET}]
+        self.calls = []
+
+    async def evaluate_intent(self, context):
+        self.calls.append("intent")
+        return IntentResult(appropriate=True, reason="Matches product specification")
+
+    async def review(self, kind, context):
+        self.calls.append(kind)
+        return ReviewResult(summary="Reviewed " + kind + " evidence")
+
+    async def complete(self, messages, tools=None):
+        self.calls.append("react")
+        return {
+            "role": "assistant",
+            "content": "Finalize recorded evidence.",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "post_github_decision", "arguments": "{}"},
+                }
+            ],
+        }
+
+
+@asynccontextmanager
+async def service(tmp_path, *, gh=None, sandbox=None, peer="127.0.0.1", **settings):
+    config = Settings(
+        shared_secret=SECRET, allowed_repositories=["org/repo"], data_dir=tmp_path, **settings
+    )
+    github = gh or FakeGitHub()
+    execution = sandbox or FakeSandbox()
+    models = []
+
+    def factory():
+        model = FakeLLM()
+        models.append(model)
+        return model
+
+    app = create_app(config, github=github, sandbox=execution, llm_factory=factory)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            base_url="http://agent.internal",
+            transport=httpx.ASGITransport(app=app, client=(peer, 12345)),
+        ) as client:
+            yield app, client, github, execution, models
+
+
+async def wait_status(store, run_id, expected="completed"):
+    async with asyncio.timeout(5):
+        while True:
+            row = await store.get(run_id)
+            if row and row["status"] == expected:
+                return row
+            if row and row["status"] == "failed" and expected != "failed":
+                pytest.fail(f"Run failed: {row['error']}")
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["expired", "future", "body", "target", "method", "delivery", "missing", "duplicate_header"],
+)
+async def test_hmac_rejects_altered_request_and_expired_events(tmp_path, mutation):
+    async with service(tmp_path) as (_, client, gh, _, _):
+        body = event().model_dump_json().encode()
+        auth = headers(body)
+        target = "/v1/events"
+        method = "POST"
+        if mutation == "expired":
+            auth = headers(body, stamp=int(time.time()) - 301)
+        elif mutation == "future":
+            auth = headers(body, stamp=int(time.time()) + 301)
+        elif mutation == "body":
+            body += b" "
+        elif mutation == "target":
+            target += "?altered=true"
+        elif mutation == "method":
+            method = "GET"
+        elif mutation == "delivery":
+            auth["x-github-delivery"] = "different_delivery"
+        elif mutation == "missing":
+            auth.pop("x-hub-signature-256")
+        elif mutation == "duplicate_header":
+            auth = [*auth.items(), ("x-agent-timestamp", auth["x-agent-timestamp"])]
+        response = await client.request(method, target, content=body, headers=auth)
+        assert response.status_code == 401
+        assert not gh.fetches
+
+
+async def test_ip_allowlist_ignores_spoofed_forwarded_peer(tmp_path):
+    async with service(tmp_path, peer="192.0.2.10") as (_, client, _, _, _):
+        body = event().model_dump_json().encode()
+        auth = headers(body)
+        auth["x-forwarded-for"] = "127.0.0.1"
+        response = await client.post("/v1/events", content=body, headers=auth)
+        assert response.status_code == 403
+        assert (await client.get("/healthz")).status_code == 403
+
+
+async def test_body_limit_applies_to_declared_and_streamed_body(tmp_path):
+    async with service(tmp_path, max_body_bytes=1024) as (_, client, _, _, _):
+        body = b"x" * 1025
+        assert (
+            await client.post("/v1/events", content=body, headers=headers(body))
+        ).status_code == 413
+
+        async def chunks():
+            yield body[:1000]
+            yield body[1000:]
+
+        response = await client.post(
+            "/v1/events", content=chunks(), headers=headers(body, delivery="chunked")
+        )
+        assert response.status_code == 413
+
+
+async def test_rate_limit_is_enforced_before_authentication(tmp_path):
+    async with service(tmp_path, requests_per_minute=2) as (_, client, _, _, _):
+        assert (await client.get("/v1/runs/unknown")).status_code == 401
+        assert (await client.get("/v1/runs/unknown")).status_code == 401
+        assert (await client.get("/v1/runs/unknown")).status_code == 429
+
+
+async def test_duplicate_delivery_and_head_reuse_one_run_and_publication(tmp_path):
+    async with service(tmp_path) as (app, client, gh, _, models):
+        first = await submit(client)
+        assert first.status_code == 202
+        run_id = first.json()["run_id"]
+        await wait_status(app.state.store, run_id)
+        for delivery in ["delivery_1", "different_delivery"]:
+            duplicate = await submit(client, delivery=delivery)
+            assert duplicate.status_code == 202
+            assert duplicate.json()["run_id"] == run_id
+            assert duplicate.json()["duplicate"]
+        assert len(gh.publications) == 1
+        assert len(models) == 1
+        assert gh.publications[0][2]["decision"] == Decision.PASS
+
+
+async def test_superseded_head_cancels_running_review_and_never_publishes_old_result(tmp_path):
+    sandbox = FakeSandbox()
+    sandbox.hold_heads.add(HEAD)
+    async with service(tmp_path, sandbox=sandbox, workers=2) as (app, client, gh, _, _):
+        old = (await submit(client)).json()["run_id"]
+        await asyncio.wait_for(sandbox.entered[HEAD].wait(), 2)
+        gh.head = NEW_HEAD
+        newer = await submit(client, head=NEW_HEAD, delivery="new_head")
+        assert newer.status_code == 202
+        new_id = newer.json()["run_id"]
+        assert new_id != old
+        await wait_status(app.state.store, new_id)
+        assert (await app.state.store.get(old))["status"] == "cancelled"
+        assert old in sandbox.cancelled
+        assert [item[1] for item in gh.publications] == [NEW_HEAD]
+        events = await app.state.store.audit_events(old)
+        assert any(item["kind"] == "cancelled" for item in events)
+        decisions = [item["data"] for item in events if item["kind"] == "decision"]
+        assert all(item["decision"] != Decision.PASS for item in decisions)
+
+
+async def test_stale_delivery_cannot_cancel_current_head(tmp_path):
+    sandbox = FakeSandbox()
+    sandbox.hold_heads.add(NEW_HEAD)
+    gh = FakeGitHub()
+    gh.head = NEW_HEAD
+    async with service(tmp_path, gh=gh, sandbox=sandbox) as (app, client, _, _, _):
+        current = (await submit(client, head=NEW_HEAD)).json()["run_id"]
+        await asyncio.wait_for(sandbox.entered[NEW_HEAD].wait(), 2)
+        stale = await submit(client, delivery="late_old_head")
+        assert stale.status_code == 409
+        assert (await app.state.store.get(current))["status"] == "running"
+        assert not sandbox.cancelled
+        sandbox.release.set()
+        await wait_status(app.state.store, current)
+        assert [item[1] for item in gh.publications] == [NEW_HEAD]
+
+
+async def test_authoritative_head_change_before_publication_cancels_without_new_event(tmp_path):
+    sandbox = FakeSandbox()
+    sandbox.hold_heads.add(HEAD)
+    async with service(tmp_path, sandbox=sandbox) as (app, client, gh, _, _):
+        run_id = (await submit(client)).json()["run_id"]
+        await asyncio.wait_for(sandbox.entered[HEAD].wait(), 2)
+        gh.head = NEW_HEAD
+        sandbox.release.set()
+        await wait_status(app.state.store, run_id, "cancelled")
+        assert not gh.publications
+        # Cancellation of the current worker must not interrupt its own cleanup.
+        async with asyncio.timeout(2):
+            while run_id not in sandbox.cancelled:
+                await app.state.store.get(run_id)
+
+
+async def test_http_queue_capacity_allows_replacement_but_rejects_another_pr(tmp_path):
+    sandbox = FakeSandbox()
+    sandbox.hold_heads.add(HEAD)
+    async with service(tmp_path, sandbox=sandbox, max_queue=1, workers=1) as (
+        app,
+        client,
+        gh,
+        _,
+        _,
+    ):
+        first = (await submit(client)).json()["run_id"]
+        await asyncio.wait_for(sandbox.entered[HEAD].wait(), 2)
+        assert (await submit(client, number=8, delivery="other_pr")).status_code == 503
+        gh.head = NEW_HEAD
+        replacement = await submit(client, head=NEW_HEAD, delivery="replacement")
+        assert replacement.status_code == 202
+        await wait_status(app.state.store, replacement.json()["run_id"])
+        assert (await app.state.store.get(first))["status"] == "cancelled"
+        assert [item[1] for item in gh.publications] == [NEW_HEAD]
+
+
+async def test_reused_delivery_with_different_content_is_rejected(tmp_path):
+    sandbox = FakeSandbox()
+    sandbox.hold_heads.add(HEAD)
+    async with service(tmp_path, sandbox=sandbox) as (_, client, _, _, _):
+        assert (await submit(client)).status_code == 202
+        assert (await submit(client, number=8)).status_code == 409
+
+
+async def test_audit_and_sha_lookup_require_auth_and_retain_redacted_evidence(tmp_path):
+    gh = FakeGitHub()
+    gh.secret_in_context = True
+    async with service(tmp_path, gh=gh) as (app, client, _, _, _):
+        run_id = (await submit(client)).json()["run_id"]
+        await wait_status(app.state.store, run_id)
+        target = f"/v1/runs/{run_id}/audit"
+        assert (await client.get(target)).status_code == 401
+        response = await client.get(
+            target, headers=headers(target=target, method="GET", delivery="audit")
+        )
+        assert response.status_code == 200
+        assert SECRET not in response.text
+        assert "[REDACTED]" in response.text
+        records = [json.loads(line) for line in response.text.splitlines()]
+        kinds = {record["kind"] for record in records}
+        assert {
+            "enqueued",
+            "started",
+            "snapshot",
+            "tool_call",
+            "tool_observation",
+            "test_plan",
+            "llm_transcript",
+            "decision",
+            "published",
+        } <= kinds
+        snapshot = next(record["data"] for record in records if record["kind"] == "snapshot")
+        assert snapshot["pr_number"] == 7
+        assert snapshot["base_sha"] == "a" * 40
+        assert snapshot["head_sha"] == HEAD
+        lookup = f"/v1/runs?repository=org%2Frepo&pr_number=7&head_sha={HEAD}"
+        response = await client.get(
+            lookup, headers=headers(target=lookup, method="GET", delivery="lookup")
+        )
+        assert response.status_code == 200
+        assert response.json()["id"] == run_id
+        assert SECRET not in response.text
+        assert json.loads(response.json()["result"])["artifacts"][-1].endswith(target)
+        mirror = (tmp_path / f"{run_id}.jsonl").read_text()
+        assert SECRET not in mirror
+        assert [json.loads(line) for line in mirror.splitlines()] == records
+
+
+async def test_persisted_interrupted_job_is_recovered_on_startup(tmp_path):
+    store = Store(tmp_path, Redactor([SECRET]))
+    await store.initialize()
+    queued, _, _ = await store.enqueue(event(), "before_restart", "digest", 10)
+    assert (await store.claim(3))["status"] == "running"
+    async with service(tmp_path) as (app, _, gh, _, models):
+        row = await wait_status(app.state.store, queued["id"])
+        assert row["attempts"] == 2
+        assert len(gh.publications) == 1
+        assert len(models) == 1
+
+
+async def test_graceful_shutdown_cancels_sandbox_and_requeues_for_restart(tmp_path):
+    sandbox = FakeSandbox()
+    sandbox.hold_heads.add(HEAD)
+    async with service(tmp_path, sandbox=sandbox, workers=1) as (app, client, gh, _, _):
+        run_id = (await submit(client)).json()["run_id"]
+        await asyncio.wait_for(sandbox.entered[HEAD].wait(), 2)
+    assert not gh.publications
+    assert run_id in sandbox.cancelled
+    assert (await app.state.store.get(run_id))["status"] == "queued"
+    async with service(tmp_path, workers=1) as (restarted, _, recovered_gh, _, _):
+        row = await wait_status(restarted.state.store, run_id)
+        assert row["attempts"] == 2
+        assert recovered_gh.publications[0][0] == run_id
+
+
+async def test_publication_retry_preserves_original_decision_and_does_not_rerun_model(tmp_path):
+    gh = FakeGitHub()
+    gh.fail_publications = 1
+    async with service(tmp_path, gh=gh) as (app, client, _, _, models):
+        run_id = (await submit(client)).json()["run_id"]
+        row = await wait_status(app.state.store, run_id)
+        assert row["attempts"] == 2
+        assert len(models) == 1
+        assert len(gh.attempted_publications) == 2
+        assert gh.attempted_publications[0] == gh.attempted_publications[1]
+        assert gh.publications[0][2]["decision"] == Decision.PASS
+        records = await app.state.store.audit_events(run_id)
+        assert any(record["kind"] == "failure" for record in records)
+
+
+async def test_sandbox_failure_posts_block_and_redacts_error(tmp_path):
+    sandbox = FakeSandbox()
+    sandbox.fail = True
+    async with service(tmp_path, sandbox=sandbox) as (app, client, gh, _, _):
+        run_id = (await submit(client)).json()["run_id"]
+        row = await wait_status(app.state.store, run_id)
+        decision = ReviewDecision.model_validate_json(row["result"])
+        assert decision.decision == Decision.BLOCK
+        assert any(gate.gate == "sandbox" for gate in decision.gates)
+        assert gh.publications[0][2]["decision"] == Decision.BLOCK
+        assert SECRET not in json.dumps(gh.publications)
+        assert SECRET not in json.dumps(await app.state.store.audit_events(run_id))
+
+
+async def test_auth_failure_and_repository_allowlist_fail_closed(tmp_path):
+    gh = FakeGitHub()
+    gh.auth_error = True
+    async with service(tmp_path, gh=gh) as (_, client, _, _, _):
+        assert (await submit(client)).status_code == 503
+        body = event().model_dump_json().replace("org/repo", "other/repo").encode()
+        assert (
+            await client.post("/v1/events", content=body, headers=headers(body))
+        ).status_code == 403
+        assert not gh.publications
+
+
+async def test_queue_capacity_replay_binding_and_same_pr_replacement(tmp_path):
+    store = Store(tmp_path, Redactor([SECRET]))
+    await store.initialize()
+    original, created, cancelled = await store.enqueue(event(), "delivery", "digest", 1)
+    assert created and not cancelled
+    duplicate, created, _ = await store.enqueue(event(), "delivery", "digest", 1)
+    assert duplicate["id"] == original["id"] and not created
+    with pytest.raises(ReplayError):
+        await store.enqueue(event(), "delivery", "other_digest", 1)
+    with pytest.raises(QueueFull):
+        await store.enqueue(event(number=8), "other_pr", "other", 1)
+    replacement, created, cancelled = await store.enqueue(event(NEW_HEAD), "new_head", "new", 1)
+    assert created and cancelled == [original["id"]]
+    assert replacement["status"] == "queued"
+    assert (await store.get(original["id"]))["status"] == "cancelled"
+    await store.update(original["id"], status="completed")
+    assert (await store.get(original["id"]))["status"] == "cancelled"
+
+
+async def test_store_restart_preserves_saved_result_and_jsonl_mirror(tmp_path):
+    store = Store(tmp_path, Redactor([SECRET]))
+    await store.initialize()
+    body = event().model_dump_json().encode()
+    row, _, _ = await store.enqueue(event(), "delivery", hashlib.sha256(body).hexdigest(), 2)
+    await store.update(
+        row["id"],
+        status="publishing",
+        result=ReviewDecision(decision=Decision.BLOCK, gates=[]).model_dump_json(),
+    )
+    await store.audit(row["id"], "sample", {"password": "never-logged", "text": SECRET})
+    recovered = Store(tmp_path, Redactor([SECRET]))
+    await recovered.initialize()
+    claimed = await recovered.claim(3)
+    assert claimed["id"] == row["id"]
+    assert ReviewDecision.model_validate_json(claimed["result"]).decision == Decision.BLOCK
+    records = await recovered.audit_events(row["id"])
+    assert records[-1]["data"] == {"password": "[REDACTED]", "text": "[REDACTED]"}
+
+
+async def test_failed_worker_is_visible_in_health(tmp_path):
+    async with service(tmp_path) as (app, client, _, _, _):
+        worker = app.state.manager.workers[0]
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        response = await client.get("/healthz")
+        assert response.status_code == 503
+        assert "worker unavailable" in response.json()["detail"]
