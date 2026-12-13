@@ -8,7 +8,7 @@ The default `EXECUTION_BACKEND=unavailable` refuses execution. Select `trusted_l
 
 ## PR examples
 
-https://github.com/maddyrucos/smart-bookmarks/pull/2
+https://github.com/maddyrucos/smart-bookmarks/pull/2 <br>
 https://github.com/maddyrucos/smart-bookmarks/pull/3
 
 ## Run locally
