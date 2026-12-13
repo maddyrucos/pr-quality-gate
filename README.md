@@ -6,6 +6,11 @@ A Python 3.11+ FastAPI service for auditable PR review using a local, OpenAI-com
 
 The default `EXECUTION_BACKEND=unavailable` refuses execution. Select `trusted_local` explicitly to run trusted code from a full SHA-verified snapshot on the host. Syntax checks parse without executing project code; test execution intentionally executes trusted project code. No dependency installation happens automatically. GitHub App creation, the runner workflow, branch protection, and live GitHub/LM Studio validation remain pending.
 
+## PR examples
+
+https://github.com/maddyrucos/smart-bookmarks/pull/2
+https://github.com/maddyrucos/smart-bookmarks/pull/3
+
 ## Run locally
 
 Use Linux or macOS, Python 3.11 or newer, and an installed [uv](https://docs.astral.sh/uv/). From this directory:
@@ -65,36 +70,36 @@ There is no automatic npm install or Go module download. npm test dependencies m
 
 Environment is read at startup; changing `.env` requires a restart. Allowlists are comma-separated; surrounding spaces are stripped.
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `AGENT_SHARED_SECRET` | Required | HMAC secret, at least 32 characters. |
-| `AGENT_ALLOWED_REPOSITORIES` | Required | Exact `owner/repo` names, comma-separated. |
-| `AGENT_ALLOWED_NETWORKS` | `127.0.0.0/8,::1/128` | Allowed immediate peer IP networks; forwarded headers are ignored. |
-| `AGENT_DATA_DIR` | `./var` | Private persistent SQLite, lock, and JSONL directory. |
-| `AGENT_PUBLIC_URL` | `http://localhost:8000` | Private base URL in audit links; does not change listener binding. |
-| `AGENT_MAX_BODY_BYTES` | `16384` | Request body cap; 1,024–1,048,576 bytes. |
-| `AGENT_MAX_QUEUE` | `100` | Maximum queued, running, and publishing jobs combined. |
-| `AGENT_REQUESTS_PER_MINUTE` | `60` | Per-peer rolling limit, including health requests. |
-| `AGENT_JOB_WORKERS` | `2` | Async workers in one service process; 1–8. |
-| `AGENT_JOB_TIMEOUT_SECONDS` | `1800` | Per-attempt wall-clock limit; 1–7,200 seconds. |
-| `AGENT_MAX_ATTEMPTS` | `3` | Durable job attempt cap; 1–5. |
-| `LLM_BASE_URL` | `http://localhost:1234/v1` | Trusted local LM Studio API origin. |
-| `LLM_MODEL` | `Gemma-4-E4B` | Exact model identifier; illustrative default, replace as needed. |
-| `GITHUB_APP_ID` | Empty | App ID; empty disables processing. |
-| `GITHUB_APP_PRIVATE_KEY` | Empty | Path to an operator-owned RSA PEM file, read at startup. |
-| `GITHUB_APP_PRIVATE_KEY_BASE64` | Empty | Base64-encoded PEM alternative; path takes precedence. |
-| `GITHUB_API_URL` | `https://api.github.com` | Trusted GitHub REST origin. Enterprise deployments need separate validation. |
-| `COVERAGE_REQUIRED` | `false` | Block unavailable coverage or coverage below the threshold when true. |
-| `MINIMUM_DIFF_COVERAGE` | `80` | Changed executable line coverage percentage; 0–100. Advisory unless required. |
-| `EXECUTION_BACKEND` | `unavailable` | Set `trusted_local` explicitly to permit trusted host execution. |
-| `TRUSTED_PR_AUTHORS` | Empty | Comma-separated GitHub logins; mandatory for trusted-local mode. Fork heads are denied regardless of author. |
-| `LOCAL_PYTHON` | Current interpreter | Absolute operator-controlled Python executable; target-project dependencies must already be installed. |
-| `LOCAL_EXECUTION_PATH` | OS default executable PATH | Absolute directories only; configured Python's bin directory is prepended. |
-| `LOCAL_TIMEOUT_SECONDS` | `300` | Wall-clock deadline per local command; 1–1,800 seconds. |
-| `LOCAL_MEMORY_MB` | `4096` | Per-process address-space guardrail on Linux; 256–32,768 MiB. Not applied as a memory limit on macOS. |
-| `LOCAL_TYPESCRIPT_MODULE` | Empty | Absolute operator-installed TypeScript module path outside the PR snapshot. |
-| `LOCAL_NODE_BIN` | Empty | Absolute trusted Node executable for TypeScript syntax. |
-| `LOCAL_GOFMT_BIN` | Empty | Absolute trusted gofmt executable for Go syntax. |
+| Variable                        | Default                    | Meaning                                                                                                      |
+| ------------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `AGENT_SHARED_SECRET`           | Required                   | HMAC secret, at least 32 characters.                                                                         |
+| `AGENT_ALLOWED_REPOSITORIES`    | Required                   | Exact `owner/repo` names, comma-separated.                                                                   |
+| `AGENT_ALLOWED_NETWORKS`        | `127.0.0.0/8,::1/128`      | Allowed immediate peer IP networks; forwarded headers are ignored.                                           |
+| `AGENT_DATA_DIR`                | `./var`                    | Private persistent SQLite, lock, and JSONL directory.                                                        |
+| `AGENT_PUBLIC_URL`              | `http://localhost:8000`    | Private base URL in audit links; does not change listener binding.                                           |
+| `AGENT_MAX_BODY_BYTES`          | `16384`                    | Request body cap; 1,024–1,048,576 bytes.                                                                     |
+| `AGENT_MAX_QUEUE`               | `100`                      | Maximum queued, running, and publishing jobs combined.                                                       |
+| `AGENT_REQUESTS_PER_MINUTE`     | `60`                       | Per-peer rolling limit, including health requests.                                                           |
+| `AGENT_JOB_WORKERS`             | `2`                        | Async workers in one service process; 1–8.                                                                   |
+| `AGENT_JOB_TIMEOUT_SECONDS`     | `1800`                     | Per-attempt wall-clock limit; 1–7,200 seconds.                                                               |
+| `AGENT_MAX_ATTEMPTS`            | `3`                        | Durable job attempt cap; 1–5.                                                                                |
+| `LLM_BASE_URL`                  | `http://localhost:1234/v1` | Trusted local LM Studio API origin.                                                                          |
+| `LLM_MODEL`                     | `Gemma-4-E4B`              | Exact model identifier; illustrative default, replace as needed.                                             |
+| `GITHUB_APP_ID`                 | Empty                      | App ID; empty disables processing.                                                                           |
+| `GITHUB_APP_PRIVATE_KEY`        | Empty                      | Path to an operator-owned RSA PEM file, read at startup.                                                     |
+| `GITHUB_APP_PRIVATE_KEY_BASE64` | Empty                      | Base64-encoded PEM alternative; path takes precedence.                                                       |
+| `GITHUB_API_URL`                | `https://api.github.com`   | Trusted GitHub REST origin. Enterprise deployments need separate validation.                                 |
+| `COVERAGE_REQUIRED`             | `false`                    | Block unavailable coverage or coverage below the threshold when true.                                        |
+| `MINIMUM_DIFF_COVERAGE`         | `80`                       | Changed executable line coverage percentage; 0–100. Advisory unless required.                                |
+| `EXECUTION_BACKEND`             | `unavailable`              | Set `trusted_local` explicitly to permit trusted host execution.                                             |
+| `TRUSTED_PR_AUTHORS`            | Empty                      | Comma-separated GitHub logins; mandatory for trusted-local mode. Fork heads are denied regardless of author. |
+| `LOCAL_PYTHON`                  | Current interpreter        | Absolute operator-controlled Python executable; target-project dependencies must already be installed.       |
+| `LOCAL_EXECUTION_PATH`          | OS default executable PATH | Absolute directories only; configured Python's bin directory is prepended.                                   |
+| `LOCAL_TIMEOUT_SECONDS`         | `300`                      | Wall-clock deadline per local command; 1–1,800 seconds.                                                      |
+| `LOCAL_MEMORY_MB`               | `4096`                     | Per-process address-space guardrail on Linux; 256–32,768 MiB. Not applied as a memory limit on macOS.        |
+| `LOCAL_TYPESCRIPT_MODULE`       | Empty                      | Absolute operator-installed TypeScript module path outside the PR snapshot.                                  |
+| `LOCAL_NODE_BIN`                | Empty                      | Absolute trusted Node executable for TypeScript syntax.                                                      |
+| `LOCAL_GOFMT_BIN`               | Empty                      | Absolute trusted gofmt executable for Go syntax.                                                             |
 
 `GITHUB_WEBHOOK_SECRET` is not used: this service receives signed private HTTP calls, not GitHub webhooks. No installation ID is supplied by the caller; the client resolves it through GitHub. The GitHub App and runner provisioning runbook remain later integration work.
 
@@ -102,18 +107,22 @@ Environment is read at startup; changing `.env` requires a restart. Allowlists a
 
 All routes require an allowlisted peer and are rate limited. Request bodies have a ten-second read deadline. Except `GET /healthz`, they also require HMAC authentication.
 
-| Method and target | Response |
-|---|---|
-| `GET /healthz` | Process health and configured adapter information. |
-| `POST /v1/events` | HTTP 202 with `run_id`, `status`, `duplicate`, and relative `audit_url`. |
-| `GET /v1/runs/{run_id}` | Durable run record; `result` and `publication` are JSON strings when present. |
-| `GET /v1/runs?repository=owner%2Frepo&pr_number=7&head_sha=...` | Lookup by repository, PR number, and head. |
-| `GET /v1/runs/{run_id}/audit` | Canonical redacted JSONL audit, in event order. |
+| Method and target                                               | Response                                                                      |
+| --------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `GET /healthz`                                                  | Process health and configured adapter information.                            |
+| `POST /v1/events`                                               | HTTP 202 with `run_id`, `status`, `duplicate`, and relative `audit_url`.      |
+| `GET /v1/runs/{run_id}`                                         | Durable run record; `result` and `publication` are JSON strings when present. |
+| `GET /v1/runs?repository=owner%2Frepo&pr_number=7&head_sha=...` | Lookup by repository, PR number, and head.                                    |
+| `GET /v1/runs/{run_id}/audit`                                   | Canonical redacted JSONL audit, in event order.                               |
 
 Event schema, with no extra fields:
 
 ```json
-{"repository":"owner/repo","pr_number":7,"head_sha":"0123456789abcdef0123456789abcdef01234567"}
+{
+  "repository": "owner/repo",
+  "pr_number": 7,
+  "head_sha": "0123456789abcdef0123456789abcdef01234567"
+}
 ```
 
 The payload is only routing information. GitHub provides authoritative PR metadata, current head, base and merge-base SHAs, file contents, and repository configuration. A stale event head receives HTTP 409.
