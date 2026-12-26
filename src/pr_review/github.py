@@ -16,6 +16,7 @@ import json
 import re
 import time
 import unicodedata
+from collections.abc import AsyncIterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -27,7 +28,15 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from pr_review.analysis import ignored_reason
 from pr_review.execution_models import RepositorySnapshot, SnapshotFile, snapshot_digest
-from pr_review.models import ChangedFile, Decision, PRComment, PRContext, ReviewDecision
+from pr_review.models import (
+    ChangedFile,
+    Decision,
+    PRComment,
+    PRContext,
+    ReviewDecision,
+    discussion_fingerprint,
+    run_key,
+)
 
 MAX_FILE_BYTES = 512_000
 MAX_CONTEXT_BYTES = 4_000_000
@@ -267,6 +276,18 @@ class GitHubClient:
         pr = await self._pr(repository, pr_number)
         return _sha(pr["head"]["sha"]), _sha(pr["base"]["sha"])
 
+    async def review_identity(self, repository: str, number: int) -> tuple[str, str, str]:
+        pr = await self._pr(repository, number)
+        if pr.get("state", "open") != "open":
+            raise StaleHeadError("PR is closed")
+        token = await self._token(repository)
+        body, linked_spec, comments = await self._discussion(repository, number, pr, token)
+        return _sha(pr["head"]["sha"]), _sha(pr["base"]["sha"]), discussion_fingerprint(
+            pr.get("title", ""), body, linked_spec, bool(pr.get("draft", False)),
+            (pr.get("user") or {}).get("login"),
+            (pr.get("head", {}).get("repo") or {}).get("full_name"), comments,
+        )
+
     async def current_head(self, repository: str, pr_number: int) -> str:
         head, _ = await self.current_identity(repository, pr_number)
         return head
@@ -459,6 +480,7 @@ class GitHubClient:
     async def fetch_context(
         self, repository: str, pr_number: int, expected_head: str,
         *, previous_head: str | None = None, previous_base: str | None = None,
+        previous_fingerprint: str | None = None,
     ) -> PRContext:
         """Fetch bounded snapshots at immutable SHAs; reject stale and incomplete input.
 
@@ -475,6 +497,12 @@ class GitHubClient:
         if pr.get("state", "open") != "open":
             raise StaleHeadError("PR is no longer open")
         token = await self._token(repository)
+        body, linked_spec, comments = await self._discussion(repository, pr_number, pr, token)
+        fingerprint = discussion_fingerprint(
+            pr.get("title", ""), body, linked_spec, bool(pr.get("draft", False)),
+            (pr.get("user") or {}).get("login"),
+            (pr.get("head", {}).get("repo") or {}).get("full_name"), comments,
+        )
         comparison = await self._compare(repository, base, head, token)
         merge = _sha(comparison["merge_base_commit"]["sha"])
         merge_comparison = await self._compare(repository, merge, head, token)
@@ -484,7 +512,8 @@ class GitHubClient:
             raise GitHubError("PR file list is incomplete")
         incremental: dict[str, Any] | None = None
         review_base: str | None = None
-        if previous_head and previous_base == base and previous_head != head:
+        if (previous_head and previous_base == base and previous_head != head
+                and previous_fingerprint == fingerprint):
             previous_head = _sha(previous_head)
             # If GitHub no longer knows the earlier SHA after a force push, fall
             # back to a complete review. Other upstream errors fail closed.
@@ -629,31 +658,8 @@ class GitHubClient:
                     value, binary = await content(path, base)
                     if not binary:
                         config[path] = value
-        body = pr.get("body") or ""
-        linked_spec = ""
-        # Only explicit Related Issue references, and only the same repository.
-        related = re.search(r"(?im)^\s*(?:#+\s*)?Related Issue\s*:\s*(.+)$", body)
-        if related:
-            reference = related.group(1).strip()
-            match = re.fullmatch(r"#([0-9]+)", reference) or re.fullmatch(
-                rf"https://github\.com/{re.escape(repository)}/issues/([0-9]+)", reference
-            )
-            if match:
-                issue = await self._request(
-                    "GET", f"/repos/{repository}/issues/{int(match.group(1))}", token
-                )
-                issue_body = issue.get("body") or ""
-                if re.search(r"(?im)^\s*(?:#+\s*)?(?:Spec|Specification)\s*:", issue_body):
-                    linked_spec = issue_body
-        if len(body) + len(linked_spec) > 100_000:
-            raise GitHubError("PR specification exceeds size limit")
-        comments = await self._review_comments(repository, pr_number, token)
-        current = await self._pr(repository, pr_number)
-        if (
-            _sha(current["head"]["sha"]) != head or _sha(current["base"]["sha"]) != base
-            or current.get("state", "open") != "open"
-        ):
-            raise StaleHeadError("PR head/base or state changed during fetch")
+        if await self.review_identity(repository, pr_number) != (head, base, fingerprint):
+            raise StaleHeadError("PR identity or discussion changed during fetch")
         return PRContext(
             repository=repository,
             pr_number=pr_number,
@@ -675,6 +681,30 @@ class GitHubClient:
             review_files=review_files,
         )
 
+    async def _discussion(
+        self, repository: str, pr_number: int, pr: dict[str, Any], token: str,
+    ) -> tuple[str, str, list[PRComment]]:
+        body = pr.get("body") or ""
+        linked_spec = ""
+        # Only explicit Related Issue references, and only the same repository.
+        related = re.search(r"(?im)^\s*(?:#+\s*)?Related Issue\s*:\s*(.+)$", body)
+        if related:
+            reference = related.group(1).strip()
+            match = re.fullmatch(r"#([0-9]+)", reference) or re.fullmatch(
+                rf"https://github\.com/{re.escape(repository)}/issues/([0-9]+)", reference
+            )
+            if match:
+                issue = await self._request(
+                    "GET", f"/repos/{repository}/issues/{int(match.group(1))}", token
+                )
+                issue_body = issue.get("body") or ""
+                if re.search(r"(?im)^\s*(?:#+\s*)?(?:Spec|Specification)\s*:", issue_body):
+                    linked_spec = issue_body
+        if len(body) + len(linked_spec) > 100_000:
+            raise GitHubError("PR specification exceeds size limit")
+        comments = await self._review_comments(repository, pr_number, token)
+        return body, linked_spec, comments
+
     async def _review_comments(self, repo: str, number: int, token: str) -> list[PRComment]:
         """Get discussion, submitted review bodies, and inline threads, as untrusted evidence."""
         comments: list[PRComment] = []
@@ -685,9 +715,15 @@ class GitHubClient:
             ("inline", f"/repos/{repo}/pulls/{number}/comments"),
         )
         for kind, path in sources:
-            for item in await self._pages(path, token):
+            async for item in self._page_items(path, token):
                 if not isinstance(item, dict):
                     raise GitHubError("Invalid PR comment")
+                # Exclude only the App's own generated review summaries; otherwise
+                # every successful publication would invalidate its fingerprint.
+                if (kind == "discussion"
+                    and str((item.get("performed_via_github_app") or {}).get("id")) == self.app_id
+                    and re.match(r"^<!-- local-pr-review:[0-9a-f]{64} -->\n", item.get("body") or "")):
+                    continue
                 comment = PRComment(
                     id=item["id"],
                     kind=kind,
@@ -708,8 +744,8 @@ class GitHubClient:
                 comments.append(comment)
         return sorted(comments, key=lambda comment: (comment.created_at or "", comment.kind, comment.id))
 
-    async def _pages(self, path: str, token: str, key: str | None = None) -> list[dict[str, Any]]:
-        results: list[dict[str, Any]] = []
+    async def _page_items(self, path: str, token: str, key: str | None = None) -> AsyncIterator[dict[str, Any]]:
+        total = 0
         for page in range(1, 21):
             params: dict[str, Any] = {"per_page": 100, "page": page}
             if key == "check_runs":
@@ -718,12 +754,17 @@ class GitHubClient:
             items = data.get(key) if key else data
             if not isinstance(items, list):
                 raise GitHubError("Invalid GitHub listing")
-            results.extend(items)
+            total += len(items)
+            for item in items:
+                yield item
             if len(items) < 100:
-                if key and data.get("total_count", len(results)) > len(results):
+                if key and data.get("total_count", total) > total:
                     raise GitHubError("Incomplete GitHub listing")
-                return results
+                return
         raise GitHubError("GitHub listing exceeds reconciliation limit")
+
+    async def _pages(self, path: str, token: str, key: str | None = None) -> list[dict[str, Any]]:
+        return [item async for item in self._page_items(path, token, key)]
 
     async def publish(
         self, run_id: str, context: PRContext, decision: ReviewDecision
@@ -736,16 +777,13 @@ class GitHubClient:
         """
         async with self._publish_lock:
             repo, number = context.repository, context.pr_number
-            current = await self._pr(repo, number)
-            if (
-                current["head"]["sha"] != context.head_sha
-                or current["base"]["sha"] != context.base_sha
-                or current.get("state", "open") != "open"
-            ):
+            identity = (context.head_sha, context.base_sha, context.discussion_fingerprint())
+            if await self.review_identity(repo, number) != identity:
                 raise StaleHeadError("Refusing to publish a superseded review")
             token = await self._token(repo)
-            external_id = "local-pr-review:" + hashlib.sha256(run_id.encode()).hexdigest()
-            marker = f"<!-- {external_id} -->"
+            reconciliation_id = "local-pr-review:" + hashlib.sha256(run_key(repo, number, context.head_sha).encode()).hexdigest()
+            external_id = f"{reconciliation_id}:{context.base_sha}:{identity[2]}"
+            marker = f"<!-- {reconciliation_id} -->"
             checks = await self._pages(
                 f"/repos/{repo}/commits/{context.head_sha}/check-runs", token, "check_runs"
             )
@@ -753,7 +791,8 @@ class GitHubClient:
             existing_checks = [
                 item
                 for item in checks
-                if item.get("external_id") == external_id
+                if (item.get("external_id") == reconciliation_id
+                    or str(item.get("external_id", "")).startswith(reconciliation_id + ":"))
                 and str(item.get("app", {}).get("id")) == self.app_id
             ]
             existing_comments = [
@@ -768,7 +807,7 @@ class GitHubClient:
             conclusion = {
                 Decision.PASS: "success",
                 Decision.BLOCK: "failure",
-                Decision.HUMAN: "neutral",
+                Decision.HUMAN: "failure",
             }[decision.decision]
             payload: dict[str, Any] = {
                 "name": "Local PR Review",
@@ -777,25 +816,8 @@ class GitHubClient:
                 "external_id": external_id,
                 "output": {"title": f"PR review: {decision.decision.value}", "summary": summary},
             }
-            current = await self._pr(repo, number)
-            if (
-                current["head"]["sha"] != context.head_sha
-                or current["base"]["sha"] != context.base_sha
-                or current.get("state", "open") != "open"
-            ):
-                raise StaleHeadError("PR base/head changed before publication")
-            if existing_checks:
-                check = await self._request(
-                    "PATCH",
-                    f"/repos/{repo}/check-runs/{existing_checks[0]['id']}",
-                    token,
-                    payload=payload,
-                )
-            else:
-                payload["head_sha"] = context.head_sha
-                check = await self._request(
-                    "POST", f"/repos/{repo}/check-runs", token, payload=payload
-                )
+            if await self.review_identity(repo, number) != identity:
+                raise StaleHeadError("PR identity changed before publication")
             comment_payload = {"body": marker + "\n" + summary}
             if existing_comments:
                 comment = await self._request(
@@ -810,6 +832,22 @@ class GitHubClient:
                     f"/repos/{repo}/issues/{number}/comments",
                     token,
                     payload=comment_payload,
+                )
+            # Publish the report before completing the gate. If comment posting
+            # failed, no newly successful check can be exposed.
+            if await self.review_identity(repo, number) != identity:
+                raise StaleHeadError("PR identity changed during publication")
+            if existing_checks:
+                check = await self._request(
+                    "PATCH",
+                    f"/repos/{repo}/check-runs/{existing_checks[0]['id']}",
+                    token,
+                    payload=payload,
+                )
+            else:
+                payload["head_sha"] = context.head_sha
+                check = await self._request(
+                    "POST", f"/repos/{repo}/check-runs", token, payload=payload
                 )
             return {"check_id": int(check["id"]), "comment_id": int(comment["id"])}
 

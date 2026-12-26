@@ -3,7 +3,7 @@
 name: PR review submission
 on:
   pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review]
+    types: [opened, reopened, synchronize, ready_for_review, edited]
 permissions: {}
 concurrency:
   group: pr-review-${{ github.repository }}-${{ github.event.pull_request.number }}
@@ -20,6 +20,7 @@ jobs:
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
           NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           ACTION: ${{ github.event.action }}
           IS_DRAFT: ${{ github.event.pull_request.draft }}
           AGENT_URL: ${{ vars.AGENT_URL }}
@@ -76,21 +77,25 @@ jobs:
 
           body = json.dumps(dict(repository=repo, pr_number=int(number), head_sha=sha,
                                  action=action), separators=(",", ":")).encode()
-          expected = hashlib.sha256(f"{repo}:{number}:{sha}".encode()).hexdigest()[:32]
           status, accepted = call("POST", "/v1/events", body)
-          if status != 202 or accepted.get("run_id") != expected:
+          expected = accepted.get("run_id", "")
+          if status != 202 or not re.fullmatch(r"[0-9a-f]{32}", expected):
               raise SystemExit("Agent did not acknowledge the expected run")
           print(f"Agent accepted PR #{number} at {sha}, run {expected}")
           while time.monotonic() < deadline:
               _, row = call("GET", f"/v1/runs/{expected}")
-              if row.get("head_sha") != sha or row.get("repository") != repo or row.get("pr_number") != int(number):
+              if (row.get("head_sha") != sha or row.get("repository") != repo
+                  or row.get("pr_number") != int(number) or row.get("base_sha") != os.environ["BASE_SHA"]):
                   raise SystemExit("Agent returned a different review identity")
               state = row.get("status")
               if state == "completed":
                   result = json.loads(row.get("result") or "{}")
                   if result.get("decision") != "pass" or not row.get("publication"):
                       raise SystemExit("Review did not pass; see authenticated audit and PR comment")
-                  print("Review passed and was published.")
+                  _, verified = call("GET", f"/v1/runs/{expected}/verify")
+                  if verified != {"verified": True, "run_id": expected}:
+                      raise SystemExit("Current PR review could not be verified")
+                  print("Review passed, was published, and current context was verified.")
                   break
               if state in {"failed", "cancelled"}:
                   raise SystemExit(f"Review {state}")

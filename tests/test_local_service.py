@@ -19,6 +19,11 @@ class SnapshotGitHub(FakeGitHub):
         self.mode = mode
         self.exports = 0
 
+    async def review_identity(self, repository, number):
+        head, base = await self.current_identity(repository, number)
+        ctx = await self.fetch_context(repository, number, head)
+        return head, base, ctx.discussion_fingerprint()
+
     async def fetch_context(self, repository, number, expected, **kwargs):
         ctx = await super().fetch_context(repository, number, expected, **kwargs)
         ctx.author = "outsider" if self.mode == "untrusted" else "maintainer"

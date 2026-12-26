@@ -153,8 +153,8 @@ def context() -> PRContext:
         head_sha=HEAD,
         merge_base_sha=BASE,
         title="Change",
-        body="Spec: change",
-        files=[],
+        body="Description: Change.\nSpec: Update x.\nChange Type: modification_of_existing_behavior",
+        files=[], author="trusted-author", head_repository=REPO,
     )
 
 
@@ -222,7 +222,7 @@ async def test_stale_head_rejected_without_fetch_or_publish(private_key: str) ->
 
 @pytest.mark.parametrize(
     "value,conclusion",
-    [(Decision.PASS, "success"), (Decision.BLOCK, "failure"), (Decision.HUMAN, "neutral")],
+    [(Decision.PASS, "success"), (Decision.BLOCK, "failure"), (Decision.HUMAN, "failure")],
 )
 async def test_publish_idempotent_check_and_comment(
     private_key: str, value: Decision, conclusion: str
@@ -346,7 +346,10 @@ async def test_comment_marker_from_wrong_app_cannot_be_updated(private_key: str)
         github = GitHubClient("123", private_key, client)
         await github.publish("run", context(), decision())
         fake.comments[0]["performed_via_github_app"] = {"id": 999}
-        await github.publish("run", context(), decision())
+        with pytest.raises(StaleHeadError):
+            await github.publish("run", context(), decision())
+        updated = await github.fetch_context(REPO, 1, HEAD)
+        await github.publish("run", updated, decision())
     assert len(fake.comments) == 2
     assert not any(r.method == "PATCH" and "/issues/comments/" in r.url.path for r in fake.requests)
     listing = [r for r in fake.requests if r.method == "GET" and r.url.path.endswith("/check-runs")]
@@ -752,8 +755,9 @@ async def test_incremental_delta_and_pr_comment_pagination(private_key: str) -> 
     async with httpx.AsyncClient(
         base_url="https://api.github.com", transport=httpx.MockTransport(fake)
     ) as client:
-        ctx = await GitHubClient("123", private_key, client).fetch_context(
-            REPO, 1, HEAD, previous_head=OTHER, previous_base=BASE,
+        github = GitHubClient("123", private_key, client)
+        ctx = await github.fetch_context(
+            REPO, 1, HEAD, previous_head=OTHER, previous_base=BASE, previous_fingerprint=(await github.review_identity(REPO, 1))[2],
         )
     assert ctx.review_base_sha == OTHER
     assert {file.path for file in ctx.files} == {"module.py", "second.py"}
@@ -776,8 +780,10 @@ async def test_incremental_falls_back_to_full_on_rebase_or_base_move(
     async with httpx.AsyncClient(
         base_url="https://api.github.com", transport=httpx.MockTransport(fake)
     ) as client:
-        ctx = await GitHubClient("123", private_key, client).fetch_context(
+        github = GitHubClient("123", private_key, client)
+        ctx = await github.fetch_context(
             REPO, 1, HEAD, previous_head=OTHER, previous_base=prior_base,
+            previous_fingerprint=(await github.review_identity(REPO, 1))[2],
         )
     assert ctx.review_base_sha is None
     assert ctx.review_files is None
@@ -797,3 +803,41 @@ async def test_incremental_comment_overflow_fails_closed(private_key: str) -> No
                 await GitHubClient("123", private_key, client).fetch_context(REPO, 1, HEAD)
     finally:
         adapter.MAX_COMMENT_BYTES = old
+
+
+async def test_context_fingerprint_tracks_changes_excludes_own_report(private_key: str) -> None:
+    fake = FakeGitHub()
+    async with httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(fake)
+    ) as client:
+        github = GitHubClient("123", private_key, client)
+        ctx = await github.fetch_context(REPO, 1, HEAD)
+        original = ctx.discussion_fingerprint()
+        await github.publish("run", ctx, decision())
+        assert (await github.review_identity(REPO, 1))[2] == original
+        fake.comments.append({"id": 90, "body": "Please review"})
+        added = (await github.review_identity(REPO, 1))[2]
+        assert added != original
+        fake.comments[-1]["body"] = "New requirement"
+        assert (await github.review_identity(REPO, 1))[2] != added
+        fake.comments.pop()
+        assert (await github.review_identity(REPO, 1))[2] == original
+        fake.body += "\nNew requirement"
+        assert (await github.review_identity(REPO, 1))[2] != original
+
+
+async def test_comment_publish_failure_cannot_create_success_check(private_key: str) -> None:
+    fake = FakeGitHub()
+    fake.fail_comment_once = True
+    async with httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(fake)
+    ) as client:
+        github = GitHubClient("123", private_key, client)
+        with pytest.raises(GitHubError):
+            await github.publish("run", context(), decision())
+        assert not fake.checks
+        await github.publish("run", context(), decision())
+        assert fake.checks[0]["conclusion"] == "success"
+        assert fake.checks[0]["external_id"].endswith(
+            f":{BASE}:{context().discussion_fingerprint()}"
+        )

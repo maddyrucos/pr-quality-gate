@@ -1,11 +1,12 @@
 # Copy to .github/workflows/review-required.yml in the trusted target project.
 # Enforce this workflow from trusted configuration (required workflow ruleset,
 # or protect workflow edits with CODEOWNERS and independent review).
+# Optional diagnostic only. Require the trusted submission workflow instead.
 # No checkout, no private agent secrets, no self-hosted runner.
 name: PR review gate
 on:
   pull_request:
-    types: [opened, reopened, synchronize, ready_for_review]
+    types: [opened, reopened, synchronize, ready_for_review, edited]
 permissions:
   checks: read
 jobs:
@@ -39,7 +40,7 @@ jobs:
               or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)):
               raise SystemExit("Invalid review identity or missing REVIEW_APP_ID")
           run_id = hashlib.sha256(f"{repo}:{number}:{head}".encode()).hexdigest()[:32]
-          external_id = "local-pr-review:" + hashlib.sha256(run_id.encode()).hexdigest()
+          external_prefix = "local-pr-review:" + hashlib.sha256(run_id.encode()).hexdigest() + ":" + base + ":"
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, *args):
                   return None
@@ -60,11 +61,10 @@ jobs:
                   checks = data["check_runs"]
                   for check in checks:
                       if (check.get("name") == "Local PR Review"
-                          and check.get("external_id") == external_id
+                          and re.fullmatch(re.escape(external_prefix) + r"[0-9a-f]{64}", check.get("external_id") or "")
                           and check.get("head_sha") == head
                           and str((check.get("app") or {}).get("id")) == app
-                          and f"Commit: `{head}` (base `{base}`)." in
-                              ((check.get("output") or {}).get("summary") or "")):
+                          ):
                           matches.append(check)
                   if len(checks) < 100:
                       break
@@ -74,7 +74,7 @@ jobs:
                   raise SystemExit("Ambiguous review check")
               if matches and matches[0].get("status") == "completed":
                   if matches[0].get("conclusion") != "success":
-                      raise SystemExit("Review did not pass (neutral also fails)")
+                      raise SystemExit("Review did not pass")
                   print("Exact PR head/base passed the configured GitHub App review")
                   break
               time.sleep(15)

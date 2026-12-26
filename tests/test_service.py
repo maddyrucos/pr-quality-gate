@@ -94,6 +94,13 @@ class FakeGitHub:
             raise GitHubError("Authentication failed")
         return self.head, "a" * 40
 
+    async def review_identity(self, repository, number):
+        head, base = await self.current_identity(repository, number)
+        context = make_context(head, number)
+        if self.secret_in_context:
+            context.body += "\nOperational note: " + SECRET
+        return head, base, context.discussion_fingerprint()
+
     async def current_head(self, repository, number):
         return (await self.current_identity(repository, number))[0]
 
@@ -550,6 +557,53 @@ async def test_checkpoint_only_published_completed_pass_and_reopen_retry(tmp_pat
     retry, created, _ = await store.enqueue(
         event(NEW_HEAD).model_copy(update={"action":"reopened"}), "d-3", "hash-3", 10, "a"*40
     )
-    assert created and retry["id"] == second["id"]
+    assert created and retry["id"] != second["id"]
     assert retry["status"] == "queued" and retry["result"] is None
     assert (await store.previous_pass("org/repo", 7, NEW_HEAD))["head_sha"] == HEAD
+
+
+async def test_context_change_creates_new_generation_and_fences_old_worker(tmp_path):
+    store = Store(tmp_path, Redactor([]))
+    await store.initialize()
+    old, _, _ = await store.enqueue(event(), "d-1", "hash-1", 10, "a"*40, "x", "p")
+    assert (await store.claim(3))["id"] == old["id"]
+    successor, created, cancelled = await store.enqueue(
+        event(), "d-2", "hash-2", 10, "a"*40, "y", "p"
+    )
+    assert created and successor["id"] != old["id"]
+    assert cancelled == [old["id"]]
+    await store.update(old["id"], status="completed", result='{"decision":"pass","gates":[]}')
+    assert (await store.get(old["id"]))["status"] == "cancelled"
+    assert (await store.claim(3))["id"] == successor["id"]
+    assert (await store.find("org/repo", 7, HEAD))["id"] == successor["id"]
+    duplicate, created, _ = await store.enqueue(event(), "d-2", "hash-2", 10, "a"*40, "y", "p")
+    assert not created and duplicate["id"] == successor["id"]
+    policy_change, created, cancelled = await store.enqueue(
+        event(), "d-3", "hash-3", 10, "a"*40, "y", "p2"
+    )
+    assert created and cancelled == [successor["id"]]
+    assert policy_change["id"] != successor["id"]
+
+
+async def test_verified_run_rejects_stale_context_and_accepts_new_generation(tmp_path):
+    async with service(tmp_path) as (app, client, gh, _, models):
+        first = await submit(client)
+        old = first.json()["run_id"]
+        await wait_status(app.state.store, old)
+
+        async def verify(run_id, delivery):
+            target = f"/v1/runs/{run_id}/verify"
+            return await client.get(target, headers=headers(
+                target=target, method="GET", delivery=delivery,
+            ))
+
+        assert (await verify(old, "verify-1")).json() == {"verified": True, "run_id": old}
+        gh.secret_in_context = True
+        assert (await verify(old, "verify-2")).status_code == 409
+        successor = await submit(client, delivery="delivery-2")
+        new = successor.json()["run_id"]
+        assert new != old
+        await wait_status(app.state.store, new)
+        assert (await verify(old, "verify-3")).status_code == 409
+        assert (await verify(new, "verify-4")).json() == {"verified": True, "run_id": new}
+        assert len(models) == 2

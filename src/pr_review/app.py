@@ -17,7 +17,7 @@ from .github import GitHubClient, GitHubError
 from .jobs import JobManager
 from .llm import LLMClient
 from .local_execution import TrustedLocalExecution
-from .models import Event
+from .models import Decision, Event, ReviewDecision
 from .redaction import Redactor
 from .sandbox import Sandbox, UnavailableSandbox
 from .store import QueueFull, ReplayError, Store
@@ -139,11 +139,12 @@ def create_app(
         # Serializing authoritative admission prevents reordered deliveries from cancelling a newer head.
         async with manager.lock(payload.repository, payload.pr_number):
             try:
-                head, base = await app.state.github.current_identity(payload.repository, payload.pr_number)
+                head, base, fingerprint = await app.state.github.review_identity(payload.repository, payload.pr_number)
                 if payload.head_sha != head:
                     raise HTTPException(409, "Event head is stale")
                 run, created, cancelled = await store.enqueue(
-                    payload, request.state.delivery, request.state.body_digest, config.max_queue, base
+                    payload, request.state.delivery, request.state.body_digest, config.max_queue, base,
+                    fingerprint, manager.policy_fingerprint
                 )
             except GitHubError:
                 raise HTTPException(503, "GitHub authentication/context unavailable") from None
@@ -167,6 +168,32 @@ def create_app(
         if not row:
             raise HTTPException(404, "Run not found")
         return row
+
+    @app.get("/v1/runs/{run_id}/verify")
+    async def verify_run(run_id: str) -> dict[str, Any]:
+        """Fresh, authenticated final check of the admitted generation, not an old check run."""
+        row = await store.get(run_id)
+        manager = app.state.manager
+        if row is None:
+            raise HTTPException(404, "Run not found")
+        if manager is None or not manager.healthy():
+            raise HTTPException(503, "Review worker unavailable")
+        async with manager.lock(row["repository"], row["pr_number"]):
+            current = await store.find(row["repository"], row["pr_number"], row["head_sha"])
+            if (
+                current is None or current["id"] != run_id or current["status"] != "completed"
+                or not current["publication"] or not current["result"]
+                or ReviewDecision.model_validate_json(current["result"]).decision != Decision.PASS
+                or current["policy_fingerprint"] != manager.policy_fingerprint
+            ):
+                raise HTTPException(409, "Run is not the current published PASS")
+            try:
+                identity = await app.state.github.review_identity(row["repository"], row["pr_number"])
+            except GitHubError:
+                raise HTTPException(409, "Cannot verify the current PR identity") from None
+            if identity != (current["head_sha"], current["base_sha"], current["fingerprint"]):
+                raise HTTPException(409, "PR context changed since review")
+            return {"verified": True, "run_id": run_id}
 
     @app.get("/v1/runs/{run_id}/audit", response_class=PlainTextResponse)
     async def audit(run_id: str) -> str:

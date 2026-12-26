@@ -10,6 +10,7 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
@@ -53,10 +54,9 @@ class Store:
                 PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS runs (
                     id TEXT PRIMARY KEY, repository TEXT NOT NULL, pr_number INTEGER NOT NULL,
-                    head_sha TEXT NOT NULL, base_sha TEXT, status TEXT NOT NULL,
+                    head_sha TEXT NOT NULL, base_sha TEXT, fingerprint TEXT, policy_fingerprint TEXT, status TEXT NOT NULL,
                     created REAL NOT NULL, updated REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-                    result TEXT, error TEXT, publication TEXT, available REAL NOT NULL DEFAULT 0,
-                    UNIQUE(repository, pr_number, head_sha));
+                    result TEXT, error TEXT, publication TEXT, available REAL NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS deliveries (
                     id TEXT PRIMARY KEY, digest TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES runs(id));
                 CREATE TABLE IF NOT EXISTS audit (
@@ -64,12 +64,37 @@ class Store:
                     event TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS audit_run ON audit(run_id, seq);
             """)
+            # Upgrade old single-row-per-head databases without dropping audit or delivery IDs.
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(runs)")}
+            if "fingerprint" not in columns:
+                db.commit()
+                db.execute("PRAGMA foreign_keys=OFF")
+                db.executescript("""
+                    BEGIN IMMEDIATE;
+                    CREATE TABLE runs_v2 (
+                        id TEXT PRIMARY KEY, repository TEXT NOT NULL, pr_number INTEGER NOT NULL,
+                        head_sha TEXT NOT NULL, base_sha TEXT, fingerprint TEXT,
+                        policy_fingerprint TEXT, status TEXT NOT NULL,
+                        created REAL NOT NULL, updated REAL NOT NULL,
+                        attempts INTEGER NOT NULL DEFAULT 0, result TEXT, error TEXT,
+                        publication TEXT, available REAL NOT NULL DEFAULT 0);
+                    INSERT INTO runs_v2(id,repository,pr_number,head_sha,base_sha,status,
+                            created,updated,attempts,result,error,publication,available)
+                        SELECT id,repository,pr_number,head_sha,base_sha,status,
+                            created,updated,attempts,result,error,publication,available FROM runs;
+                    DROP TABLE runs;
+                    ALTER TABLE runs_v2 RENAME TO runs;
+                    COMMIT;
+                """)
+                db.execute("PRAGMA foreign_keys=ON")
+            db.execute("CREATE INDEX IF NOT EXISTS runs_head ON runs(repository,pr_number,head_sha,created)")
             db.execute("UPDATE runs SET status='queued' WHERE status IN ('running','publishing')")
 
         await self._call(initialize)
 
     async def enqueue(
-        self, event: Event, delivery: str, digest: str, limit: int, current_base: str | None = None
+        self, event: Event, delivery: str, digest: str, limit: int, current_base: str | None = None,
+        fingerprint: str | None = None, policy_fingerprint: str | None = None,
     ) -> tuple[dict[str, Any], bool, list[str]]:
         def enqueue(db: sqlite3.Connection) -> tuple[dict[str, Any], bool, list[str]]:
             db.execute("BEGIN IMMEDIATE")
@@ -83,56 +108,27 @@ class Store:
                     [],
                 )
             existing = db.execute(
-                "SELECT * FROM runs WHERE repository=? AND pr_number=? AND head_sha=?",
+                "SELECT * FROM runs WHERE repository=? AND pr_number=? AND head_sha=? ORDER BY created DESC LIMIT 1",
                 (event.repository, event.pr_number, event.head_sha),
             ).fetchone()
             if existing:
-                # A repeated delivery stays idempotent. Explicit reopen may retry a
-                # failed/non-passing head; a changed base invalidates old results.
                 active = existing["status"] in {"queued", "running", "publishing"}
                 passed = (
                     existing["status"] == "completed" and existing["result"]
                     and ReviewDecision.model_validate_json(existing["result"]).decision == Decision.PASS
                 )
-                base_changed = (
-                    current_base is not None and existing["base_sha"] is not None
-                    and current_base != existing["base_sha"]
+                changed = (
+                    (current_base is not None and current_base != existing["base_sha"])
+                    or fingerprint != existing["fingerprint"]
+                    or policy_fingerprint != existing["policy_fingerprint"]
                 )
-                restart = not active and (
-                    base_changed or (event.action == "reopened" and not passed)
-                    or existing["status"] == "cancelled"
+                restart = (
+                    changed or existing["status"] == "cancelled"
+                    or (event.action in {"reopened", "edited", "manual"} and not active and not passed)
                 )
-                superseded: list[str] = []
-                if restart:
-                    queued = db.execute(
-                        "SELECT COUNT(*) FROM runs WHERE status IN ('queued','running','publishing')"
-                    ).fetchone()[0]
-                    superseded = [row[0] for row in db.execute(
-                        "SELECT id FROM runs WHERE repository=? AND pr_number=? "
-                        "AND status IN ('queued','running','publishing')",
-                        (event.repository, event.pr_number),
-                    )]
-                    if queued - len(superseded) >= limit:
-                        raise QueueFull("Queue is at capacity")
-                    for previous in superseded:
-                        db.execute("UPDATE runs SET status='cancelled', updated=? WHERE id=?",
-                                   (time.time(), previous))
-                        self._insert_audit(db, previous, "cancelled", {"superseded_by": existing["id"]})
-                    db.execute(
-                        "UPDATE runs SET status='queued', updated=?, attempts=0, result=NULL, "
-                        "error=NULL, publication=NULL, base_sha=NULL, available=0 WHERE id=?",
-                        (time.time(), existing["id"]),
-                    )
-                    self._insert_audit(db, existing["id"], "reenqueued", event.model_dump())
-                db.execute(
-                    "INSERT INTO deliveries VALUES (?,?,?)", (delivery, digest, existing["id"])
-                )
-                if restart:
-                    db.commit()
-                    for identifier in [existing["id"], *superseded]:
-                        self._mirror(db, identifier)
-                    existing = db.execute("SELECT * FROM runs WHERE id=?", (existing["id"],)).fetchone()
-                return dict(existing), restart, superseded
+                if not restart:
+                    db.execute("INSERT INTO deliveries VALUES (?,?,?)", (delivery, digest, existing["id"]))
+                    return dict(existing), False, []
             queued = db.execute(
                 "SELECT COUNT(*) FROM runs WHERE status IN ('queued','running','publishing')"
             ).fetchone()[0]
@@ -150,10 +146,10 @@ class Store:
                 "UPDATE runs SET status='cancelled', updated=? WHERE repository=? AND pr_number=? AND status IN ('queued','running','publishing')",
                 (now, event.repository, event.pr_number),
             )
-            run_id = run_key(event.repository, event.pr_number, event.head_sha)
+            run_id = uuid.uuid4().hex if existing else run_key(event.repository, event.pr_number, event.head_sha)
             db.execute(
-                "INSERT INTO runs(id,repository,pr_number,head_sha,status,created,updated) VALUES (?,?,?,?,?,?,?)",
-                (run_id, event.repository, event.pr_number, event.head_sha, "queued", now, now),
+                "INSERT INTO runs(id,repository,pr_number,head_sha,base_sha,fingerprint,policy_fingerprint,status,created,updated) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (run_id, event.repository, event.pr_number, event.head_sha, current_base, fingerprint, policy_fingerprint, "queued", now, now),
             )
             db.execute("INSERT INTO deliveries VALUES (?,?,?)", (delivery, digest, run_id))
             self._insert_audit(db, run_id, "enqueued", event.model_dump())
@@ -180,7 +176,7 @@ class Store:
     async def find(self, repository: str, number: int, head: str) -> dict[str, Any] | None:
         def find(db: sqlite3.Connection) -> dict[str, Any] | None:
             row = db.execute(
-                "SELECT * FROM runs WHERE repository=? AND pr_number=? AND head_sha=?",
+                "SELECT * FROM runs WHERE repository=? AND pr_number=? AND head_sha=? ORDER BY created DESC LIMIT 1",
                 (repository, number, head),
             ).fetchone()
             return dict(row) if row else None
@@ -224,7 +220,7 @@ class Store:
         return await self._call(claim)
 
     async def update(self, run_id: str, **fields: Any) -> None:
-        allowed = {"status", "base_sha", "result", "error", "publication", "available"}
+        allowed = {"status", "base_sha", "fingerprint", "policy_fingerprint", "result", "error", "publication", "available"}
         if not fields or not set(fields) <= allowed:
             raise ValueError("Unsupported update")
         values = {
