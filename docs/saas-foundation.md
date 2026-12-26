@@ -6,14 +6,17 @@
 
 ### Status: private advisory pilot foundation, not a hosted merge gate
 
-There are two distinct processes. The FastAPI application
+There are three distinct processes. The FastAPI application
 (`pr_review.saas_app:create_app`) authenticates and queues webhooks. A separate
 opt-in worker (`python -m pr_review.saas_worker`) retrieves immutable PR
 context, runs deterministic test-weakening inspection and two bounded
 structured LLM reviews (security and bugs), and persists a redacted advisory
-result in PostgreSQL. Neither process runs the existing JobManager, sandbox,
-syntax checks, tests, coverage tools or CI verification. There is no GitHub
-publication and no merge decision. HTTP 202 means **queued**, never approved.
+result in PostgreSQL. An optional separate publisher
+(`python -m pr_review.saas_publisher`) creates a completed, neutral GitHub
+Check called **AI advisory review**, tied to the exact reviewed head SHA.
+None runs the existing JobManager, sandbox, syntax checks, tests, coverage
+tools or CI verification. There is no merge decision and no PR comment
+publication. HTTP 202 means **queued**, never approved.
 Do not make the app a required branch-protection check.
 
 ### Local setup
@@ -36,7 +39,7 @@ uv run --locked --extra saas uvicorn pr_review.saas_app:create_app --factory \
 curl -fsS http://127.0.0.1:8001/healthz
 ```
 
-The application applies versions 1 (ingress) and 2 (advisory worker) of its schema under a PostgreSQL
+The application applies schema versions 1 (ingress), 2 (advisory worker), and 3 (publication outbox) under a PostgreSQL
 transaction advisory lock. It needs schema creation privileges on an isolated
 database/schema for first startup. Do not point it at the old agent database.
 Production migrations should use a separate migration role before a public
@@ -52,8 +55,7 @@ rollout; the runtime role should eventually be limited to data operations.
 | `EXECUTION_BACKEND` | Only `unavailable` is accepted by the environment factory | unavailable |
 
 Run the legacy and hosted service using separate configuration and credentials.
-The ingress process needs no GitHub App private key or LLM key. The worker
-must receive its own credentials explicitly; do not share them with the ingress.
+The ingress process needs no GitHub App private key or LLM key. The worker and publisher must receive their own credentials explicitly; do not share them with the ingress.
 
 ### GitHub App connection (future staging setup; not yet deployed)
 
@@ -64,9 +66,7 @@ must receive its own credentials explicitly; do not share them with the ingress.
 2. Subscribe to **Pull request** events. This ingress accepts non-draft open PR
    events `opened`, `reopened`, `synchronize`, `ready_for_review`. Other
    events/actions are ignored (including ping, closed PRs and draft PRs).
-3. Install on a selected pilot repository only. For this read-only pilot, use Metadata, Contents, Pull requests and Issues read access (Issues supplies linked specifications). Add write access to
-   checks or PRs only when advisory publication has been implemented and
-   separately tested. Do not grant contents write or administration permissions.
+3. Install on a selected pilot repository only. For this read-only pilot, use Metadata, Contents, Pull requests and Issues read access (Issues supplies linked specifications). For advisory publication, add Checks write only, not PR write. Do not grant Contents write or administration permissions.
 4. A delivery is acknowledged after the database transaction has committed.
    Retry failures through GitHub delivery redelivery; do not assume GitHub
    automatically retries failed webhook deliveries. There is no public queue
@@ -145,12 +145,12 @@ be retried and therefore billed again. It cannot promise exactly-once model
 requests, nor atomic validity across an external GitHub update and database
 commit; results identify their immutable base/head SHA.
 
-The worker makes no GitHub mutation other than creating its scoped read-only
+The review worker makes no GitHub mutation other than creating its scoped read-only
 installation token. It sends bounded, redacted PR context to the configured
 model endpoint only for approved installations. It persists advisory findings
 in `saas_webhook_jobs.result` for operator-only debugging/review. Results may
 contain confidential source-related evidence even after best-effort redaction.
-No public/customer read endpoint or GitHub Check is exposed. With an authorized
+No public/customer result read endpoint is exposed; optional check publication runs separately. With an authorized
 database administration account, view metadata first, without selecting raw
 evidence:
 
@@ -163,9 +163,80 @@ ORDER BY received_at DESC LIMIT 20;
 ```
 
 Replace the numeric ID with the installation you are authorized to inspect.
-Both processes must use the same schema/code version; stop previous v1-only
-ingress replicas before applying v2. A v1 binary intentionally refuses an
-unknown schema version.
+All processes must use the same schema/code version; stop older replicas before
+applying a newer schema version. Older binaries intentionally refuse unknown
+schema versions. A migration backfills eligible stored advisory results into
+the publication outbox, but nothing is published until the publisher is
+explicitly configured and launched.
+
+### Optional publisher: AI advisory review
+
+Only enable publication after the pilot owner has authorized posting an
+advisory check on that installation's PRs. Configure the **same GitHub App ID**
+and an operator-managed key for the publisher process, with a separate
+installation allowlist and explicit publication opt-in. The App needs Checks
+write and Pull requests read. No comments, PR writes or Contents write.
+
+```bash
+export SAAS_PUBLISHER_GITHUB_APP_ID='<same-app-numeric-id>'
+export SAAS_PUBLISHER_GITHUB_PRIVATE_KEY_PATH='/secure/path/publisher-key.pem'
+export SAAS_PUBLISHER_ALLOWED_INSTALLATION_IDS='<approved-installation-id>'
+export SAAS_ADVISORY_PUBLICATION_APPROVED=true
+uv run --locked --extra saas python -m pr_review.saas_publisher
+```
+
+| Publisher setting | Purpose | Default |
+| --- | --- | --- |
+| `SAAS_PUBLISHER_GITHUB_APP_ID` | Numeric GitHub App ID, same installation owner | required |
+| `SAAS_PUBLISHER_GITHUB_PRIVATE_KEY_PATH` | Path to operator-owned RSA PEM | required |
+| `SAAS_PUBLISHER_ALLOWED_INSTALLATION_IDS` | Comma-separated approved installations | required |
+| `SAAS_ADVISORY_PUBLICATION_APPROVED` | Explicit opt-in; must be true | false |
+| `SAAS_PUBLISHER_TIMEOUT_SECONDS` | Attempt timeout, lease 30 seconds longer | 90 |
+| `SAAS_PUBLISHER_MAX_ATTEMPTS` | Bounded publication attempts | 3 |
+| `SAAS_PUBLISHER_POLL_SECONDS` | Idle polling delay | 2 |
+
+Unlike the model worker, the publisher requests a repository-scoped token
+with Checks write and Pull requests read only (plus GitHub's Metadata read).
+Its adapter cannot fetch source, post comments or create a success/failure
+check. The App's private key itself can authorize every permission granted
+to that App, even when separate keys are configured: this is **token-level
+separation**, not a strong credential isolation boundary. Production should
+use a trusted token broker that keeps App signing keys outside model workers
+and exposes narrowly scoped tokens, and separate database roles.
+
+A durable outbox is written in the same transaction as the successful
+advisory report. One publication is allowed per immutable
+installation/repository/PR/base/head snapshot. The publisher checks current
+installation, repository, PR and both SHAs again; the check's head SHA is
+immutable, and its summary identifies the base. It creates a **neutral**
+check with clear findings counts and bounded, sanitized advice.
+**GitHub can count neutral as passing a required status. Never configure
+AI advisory review as a required check.** It is not a fail-closed merge gate.
+
+The publisher reconciles its deterministic external ID and App ID against
+the check listing before POST. It commits a single create-intent marker
+under its current database lease before calling GitHub. A lost response,
+process crash, or ambiguous network outcome never causes another POST for
+the same outbox row. A subsequent lease only looks up the existing check;
+if reconciliation cannot establish the result, the row becomes
+`ambiguous` for operator reconciliation. This deliberately sacrifices
+automatic creation retry to prevent duplicates. Do not clear the marker
+without verifying GitHub's current state and the original request outcome.
+A stale review is skipped; an already attempted but unverifiable review may
+be ambiguous. Keep the publication deduplication tombstone when designing
+retention. There is no absolute atomicity between a GitHub change and the
+database receipt, and a check can become stale after creation. Its head
+remains pinned, with the reviewed base in the summary.
+
+Operator-only status (without exposing report contents):
+
+```sql
+SELECT installation_id, repository_id, pr_id, state, attempt_count,
+       create_attempted, check_run_id, error_code
+FROM saas_advisory_publications
+WHERE installation_id = 123456
+ORDER BY created_at DESC LIMIT 20;
+```
 
 ### Before public availability
 
@@ -177,9 +248,7 @@ monitoring and billing. The current allowlist is operator-managed and jobs
 for unapproved installations are left queued; do not expose this to arbitrary
 public installations. Queue admission limits concurrent backlog, not spend
 or lifetime storage. The existing pinned review fetches a full PR snapshot;
-incremental reviewer context is a separate enhancement. Before publication,
-implement idempotent and clearly advisory comments/checks that cannot be
-mistaken for an enforcing pass. A real merge gate requires trusted CI
+incremental reviewer context is a separate enhancement. Before public publication, add authenticated customer controls, observability and operational reconciliation procedures. Keep advisory checks separate from enforcement. A real merge gate requires trusted CI
 evidence or safe isolated execution; never reuse `trusted_local` for customers.
 
 ### Tests
@@ -188,25 +257,26 @@ evidence or safe isolated execution; never reuse `trusted_local` for customers.
 uv run --locked --extra dev --extra saas pytest -q tests/test_saas_ingress.py
 # Use a dedicated test database, never production:
 SAAS_TEST_DATABASE_URL='postgresql://localhost/pr_gate_saas_test' \
-  uv run --locked --extra dev --extra saas pytest -q tests/test_saas_postgres.py tests/test_saas_worker.py
+  uv run --locked --extra dev --extra saas pytest -q tests/test_saas_postgres.py tests/test_saas_worker.py tests/test_saas_publisher.py
 ```
 
 The PostgreSQL tests create/drop separate test schemas; the test role needs
 schema creation privileges. They skip unless the test DSN is supplied.
 Coverage includes an actual HTTP-to-PostgreSQL admission, restart deduplication,
-concurrent claims, quotas, lease recovery, tenant-scoped completion fencing, v1→v2 migration, real HTTP-to-queue-to-advisory processing with mocked GitHub/model HTTP, stale PR rejection and bounded retry exhaustion.
+concurrent claims, quotas, lease recovery, tenant-scoped completion fencing, v1→v2 migration, real HTTP-to-queue-to-advisory processing with mocked GitHub/model HTTP, stale PR rejection, bounded retry exhaustion, publication outbox/lease fencing and lost GitHub check-create response reconciliation without duplicate POST.
 
 ## Русский
 
 ### Статус: закрытый пилот консультативного ревью, не обязательный гейт
 
-Два самостоятельных процесса: FastAPI `pr_review.saas_app:create_app`
+Три самостоятельных процесса: FastAPI `pr_review.saas_app:create_app`
 проверяет и ставит вебхуки в очередь; отдельный worker
 `python -m pr_review.saas_worker` загружает зафиксированный контекст PR,
 проверяет ослабление тестов статически и запускает два структурированных
-LLM-ревью (безопасность и ошибки). Результат сохраняется в PostgreSQL.
-Ни один процесс не исполняет код PR, не запускает синтаксические проверки,
-тесты, сбор покрытия или проверку CI и не публикует GitHub Checks.
+LLM-ревью (безопасность и ошибки). Результат сохраняется в PostgreSQL. Дополнительный publisher
+`python -m pr_review.saas_publisher` публикует отдельный нейтральный GitHub
+Check **AI advisory review** на проверенном SHA. Ни один процесс не исполняет код PR, не запускает синтаксические проверки,
+тесты, сбор покрытия или проверку CI и не публикует комментарии к PR.
 Ответ 202 означает **заявка записана в очередь**, не «PR прошёл проверку».
 Подключать приложение как обязательный статус проверки нельзя.
 
@@ -217,7 +287,7 @@ LLM-ревью (безопасность и ошибки). Результат с
 `uv sync --locked --extra dev --extra saas`. Обязательные переменные:
 `SAAS_DATABASE_URL` (DSN) и `GITHUB_WEBHOOK_SECRET` (от 32 символов).
 `EXECUTION_BACKEND` должен оставаться `unavailable`. Приложение применяет
-миграции 1 и 2 под транзакционной блокировкой PostgreSQL; для первой
+миграции 1, 2 и 3 под транзакционной блокировкой PostgreSQL; для первой
 инициализации необходимы права создания объектов в отдельной схеме.
 Не используй базу и секреты старого локального агента. Не коммить DSN и секреты.
 
@@ -231,8 +301,7 @@ LLM-ревью (безопасность и ошибки). Результат с
    тестовый репозиторий. Принимаются `opened`, `reopened`, `synchronize`,
    `ready_for_review` для открытых PR, не являющихся черновиками.
 3. Для режима чтения нужны права Metadata, Contents, Pull requests и Issues
-   на чтение (Issues для связанных спецификаций); запись в Checks/PR включать только после реализации и тестов
-   публикации. Не выдавать права Contents write или Administration.
+   на чтение (Issues для связанных спецификаций); для отдельного publisher добавлять только Checks write, не Pull requests write. Не выдавать права Contents write или Administration.
 4. При ошибке доставки использовать redelivery GitHub. Автоматический повтор
    не гарантирован.
 
@@ -273,8 +342,35 @@ Worker сверяет ID установки (и активность), выпу�
 перезаписать результат. При аварии возможен повторный платный LLM-вызов.
 Результаты сохраняются в `saas_webhook_jobs.result`, доступны только
 уполномоченному оператору БД и могут содержать конфиденциальные сведения.
-Публикации в GitHub нет; нет и статуса pass/block. При обновлении с v1 на v2
-сначала остановить ingress старой версии.
+Публикация отделена от worker; нет статуса pass/block. Перед применением новой миграции остановить процессы старой версии.
+
+### Публикация консультативного Check
+
+Только с разрешения владельца установки отдельно запусти
+`uv run --locked --extra saas python -m pr_review.saas_publisher`.
+Переменные: `SAAS_PUBLISHER_GITHUB_APP_ID` (ID того же GitHub App),
+`SAAS_PUBLISHER_GITHUB_PRIVATE_KEY_PATH`,
+`SAAS_PUBLISHER_ALLOWED_INSTALLATION_IDS`,
+`SAAS_ADVISORY_PUBLICATION_APPROVED=true`. Подробнее в английской таблице.
+Токен publisher ограничен конкретным ID репозитория и правами Checks write,
+Pull requests read; код и комментарии он не читает и не пишет.
+Разделение здесь на уровне токенов: приватный ключ самого GitHub App
+позволяет получить все выданные приложению права. До публичного запуска
+нужен отдельный доверенный token broker, без ключей App в LLM-worker.
+
+В одной транзакции с готовым результатом создаётся запись outbox, уникальная
+для установки, репозитория, PR и пары SHA базы/головы. Publisher повторно
+проверяет актуальность и создаёт GitHub Check **AI advisory review**
+с заключением neutral и явно пишет, что CI, тесты, синтаксис и покрытие
+не проверялись. **Не добавлять этот Check в обязательные статусы**:
+GitHub может считать neutral успешной обязательной проверкой.
+Перед POST сохраняется необратимая отметка намерения. Если ответ потерян,
+следующий обработчик только ищет Check по external_id и App ID,
+не отправляя второй POST. Если результат не найден в пределах попыток,
+статус ambiguous требует сверки оператором. Это сознательный выбор
+отсутствия дублей вместо рискованного автоповтора. Не сбрасывать отметку
+без проверки GitHub. Отчёт привязан к исходным SHA и может устареть после
+публикации. Комментарии к PR не отправляются.
 
 ### Следующий этап
 
@@ -287,13 +383,12 @@ Worker сверяет ID установки (и активность), выпу�
 останутся в очереди. Активный лимит очереди не ограничивает расходы и
 долговременное хранение.
 
-Затем добавить идемпотентную публикацию advisory-результатов, без ложного
-разрешения на merge. Для обязательного CI/CD-гейта нужен доверенный адаптер
+Перед публичным запуском добавить доступ клиентов к настройкам публикации, эксплуатационную сверку и наблюдаемость. Для обязательного CI/CD-гейта нужен доверенный адаптер
 результатов CI или изолированное исполнение и fail-closed проверка;
 `trusted_local` для пользовательских репозиториев не использовать.
 
 Для тестов используй команды английского раздела выше и отдельную тестовую
 базу, не production. Проверены реальные транзакции PostgreSQL и эмуляция
 GitHub/LLM HTTP, включая webhook→очередь→результат, миграцию, повторы,
-актуальность PR, ограничения установки и токены аренды. Реальные GitHub App
+актуальность PR, ограничения установки и токены аренды, outbox, потерю ответа при создании Check и отсутствие повторного POST. Реальные GitHub App
 и модельный провайдер не подключались.

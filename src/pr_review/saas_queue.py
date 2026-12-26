@@ -60,6 +60,43 @@ ALTER TABLE saas_webhook_jobs
 """
 
 
+_PUBLICATION_SCHEMA = """
+CREATE TABLE saas_advisory_publications (
+    job_id uuid PRIMARY KEY REFERENCES saas_webhook_jobs(id) ON DELETE CASCADE,
+    installation_id bigint NOT NULL,
+    repository_id bigint NOT NULL,
+    pr_id bigint NOT NULL,
+    head_sha char(40) NOT NULL,
+    base_sha char(40) NOT NULL,
+    state text NOT NULL DEFAULT 'pending'
+        CHECK (state IN ('pending','leased','published','skipped','failed','ambiguous')),
+    attempt_count integer NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    available_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    lease_token uuid,
+    lease_until timestamptz,
+    create_attempted boolean NOT NULL DEFAULT false,
+    check_run_id bigint CHECK (check_run_id > 0),
+    error_code text,
+    finished_at timestamptz,
+    UNIQUE (installation_id, repository_id, pr_id, base_sha, head_sha),
+    CHECK ((state = 'leased') = (lease_token IS NOT NULL AND lease_until IS NOT NULL)),
+    CHECK ((lease_token IS NULL) = (lease_until IS NULL)),
+    CHECK ((state = 'published') = (check_run_id IS NOT NULL))
+);
+CREATE INDEX saas_publications_active_idx ON saas_advisory_publications (created_at,job_id)
+    WHERE state IN ('pending','leased');
+INSERT INTO saas_advisory_publications
+    (job_id,installation_id,repository_id,pr_id,head_sha,base_sha)
+SELECT id,installation_id,repository_id,pr_id,head_sha,base_sha
+FROM saas_webhook_jobs
+WHERE status='done' AND result->>'type'='advisory' AND result->>'status'='reviewed'
+    AND result->>'head_sha'=head_sha AND result->>'base_sha'=base_sha
+ORDER BY finished_at NULLS LAST,id
+ON CONFLICT DO NOTHING;
+"""
+
+
 class DeliveryConflict(Exception):
     """Authenticated delivery identifier was reused with a different body."""
 
@@ -96,6 +133,16 @@ class Lease:
     attempt: int = 1
 
 
+@dataclass(frozen=True)
+class PublicationLease:
+    job_id: UUID
+    request: ReviewRequest
+    report: dict[str, Any]
+    token: UUID
+    attempt: int
+    create_attempted: bool
+
+
 class PostgresQueue:
     def __init__(self, dsn: str, max_queue: int, max_per_installation: int) -> None:
         self.dsn = dsn
@@ -123,7 +170,7 @@ class PostgresQueue:
             )""")
             applied = conn.execute("SELECT version FROM saas_schema_migrations").fetchall()
             versions = {row["version"] for row in applied}
-            if versions - {1, 2} or (2 in versions and 1 not in versions):
+            if versions - {1, 2, 3} or versions not in (set(), {1}, {1, 2}, {1, 2, 3}):
                 raise RuntimeError("Unsupported hosted ingress schema version")
             if 1 not in versions:
                 conn.execute(_SCHEMA)
@@ -131,6 +178,9 @@ class PostgresQueue:
             if 2 not in versions:
                 conn.execute(_WORKER_SCHEMA)
                 conn.execute("INSERT INTO saas_schema_migrations (version) VALUES (2)")
+            if 3 not in versions:
+                conn.execute(_PUBLICATION_SCHEMA)
+                conn.execute("INSERT INTO saas_schema_migrations (version) VALUES (3)")
 
     def healthy(self) -> None:
         with self._connection() as conn:
@@ -250,6 +300,19 @@ class PostgresQueue:
                 (outcome, Jsonb(report) if report is not None else None, lease.job_id,
                  lease.request.installation_id, lease.request.repository_id, lease.token),
             )
+            if (result.rowcount == 1 and outcome == "done" and report is not None
+                    and report.get("type") == "advisory" and report.get("status") == "reviewed"
+                    and report.get("head_sha") == lease.request.head_sha
+                    and report.get("base_sha") == lease.request.base_sha):
+                # Transactional outbox: no publication work exists unless its
+                # advisory report was durably committed by the lease holder.
+                conn.execute(
+                    """INSERT INTO saas_advisory_publications
+                       (job_id,installation_id,repository_id,pr_id,head_sha,base_sha)
+                       SELECT id,installation_id,repository_id,pr_id,head_sha,base_sha
+                       FROM saas_webhook_jobs WHERE id=%s
+                       ON CONFLICT DO NOTHING""", (lease.job_id,),
+                )
             return result.rowcount == 1
 
     def retry(
@@ -272,5 +335,110 @@ class PostgresQueue:
                      AND status='leased' AND lease_token=%s AND lease_until > clock_timestamp()""",
                 (max_attempts, error_code, delay_seconds, max_attempts, lease.job_id,
                  lease.request.installation_id, lease.request.repository_id, lease.token),
+            )
+            return result.rowcount == 1
+
+    def claim_publication(
+        self, lease_seconds: int, max_attempts: int, allowed_installations: tuple[int, ...]
+    ) -> PublicationLease | None:
+        if not 1 <= lease_seconds <= 3600 or not 1 <= max_attempts <= 5 or not allowed_installations:
+            raise ValueError("Invalid publication limits")
+        allowed = list(allowed_installations)
+        token = uuid4()
+        with self._connection() as conn:
+            conn.execute(
+                """UPDATE saas_advisory_publications
+                   SET state=CASE WHEN create_attempted THEN 'ambiguous' ELSE 'failed' END,
+                       lease_token=NULL,lease_until=NULL,error_code='attempt_limit',
+                       finished_at=clock_timestamp()
+                   WHERE installation_id=ANY(%s) AND attempt_count >= %s
+                     AND (state='pending' OR (state='leased' AND lease_until<=clock_timestamp()))""",
+                (allowed,max_attempts),
+            )
+            row = conn.execute(
+                """WITH chosen AS (
+                     SELECT job_id FROM saas_advisory_publications
+                     WHERE installation_id=ANY(%s) AND attempt_count < %s
+                       AND ((state='pending' AND available_at<=clock_timestamp())
+                            OR (state='leased' AND lease_until<=clock_timestamp()))
+                     ORDER BY created_at,job_id LIMIT 1 FOR UPDATE SKIP LOCKED
+                   ), claimed AS (
+                     UPDATE saas_advisory_publications AS p
+                     SET state='leased',lease_token=%s,attempt_count=attempt_count+1,
+                         lease_until=clock_timestamp() + %s * interval '1 second'
+                     FROM chosen WHERE p.job_id=chosen.job_id
+                     RETURNING p.*
+                   )
+                   SELECT j.*,c.job_id,c.attempt_count AS publication_attempt,
+                          c.create_attempted AS publication_create_attempted
+                   FROM claimed c JOIN saas_webhook_jobs j ON j.id=c.job_id""",
+                (allowed,max_attempts,token,lease_seconds),
+            ).fetchone()
+            if row is None:
+                return None
+            request = ReviewRequest(**{
+                name: row[name] for name in ReviewRequest.__dataclass_fields__
+            })
+            return PublicationLease(
+                row["job_id"], request, row["result"], token,
+                row["publication_attempt"], row["publication_create_attempted"],
+            )
+
+    def mark_check_create_attempted(self, lease: PublicationLease) -> bool:
+        """Commit intent BEFORE POST. No later lease may start a second POST."""
+        with self._connection() as conn:
+            result = conn.execute(
+                """UPDATE saas_advisory_publications SET create_attempted=true
+                   WHERE job_id=%s AND installation_id=%s AND repository_id=%s
+                     AND state='leased' AND lease_token=%s AND lease_until>clock_timestamp()
+                     AND create_attempted=false""",
+                (lease.job_id,lease.request.installation_id,lease.request.repository_id,lease.token),
+            )
+            return result.rowcount == 1
+
+    def finish_publication(
+        self, lease: PublicationLease,
+        state: Literal["published", "skipped", "failed", "ambiguous"],
+        *, check_run_id: int | None = None, error_code: str | None = None,
+    ) -> bool:
+        if state not in ("published","skipped","failed","ambiguous"):
+            raise ValueError("Invalid publication state")
+        if (state == "published") != (check_run_id is not None):
+            raise ValueError("Published publication requires a check ID")
+        if error_code not in (None,"superseded","invalid_report","reconciliation_pending"):
+            raise ValueError("Invalid publication error")
+        with self._connection() as conn:
+            result = conn.execute(
+                """UPDATE saas_advisory_publications
+                   SET state=%s,check_run_id=%s,error_code=%s,finished_at=clock_timestamp(),
+                       lease_token=NULL,lease_until=NULL
+                   WHERE job_id=%s AND installation_id=%s AND repository_id=%s
+                     AND state='leased' AND lease_token=%s AND lease_until>clock_timestamp()""",
+                (state,check_run_id,error_code,lease.job_id,lease.request.installation_id,
+                 lease.request.repository_id,lease.token),
+            )
+            return result.rowcount == 1
+
+    def retry_publication(
+        self, lease: PublicationLease, *, max_attempts: int, delay_seconds: int, error_code: str
+    ) -> bool:
+        if not 1 <= max_attempts <= 5 or not 0 <= delay_seconds <= 3600:
+            raise ValueError("Invalid publication retry policy")
+        if error_code not in ("github_unavailable","timeout","reconciliation_pending","publisher_error"):
+            raise ValueError("Invalid publication retry error")
+        with self._connection() as conn:
+            result = conn.execute(
+                """UPDATE saas_advisory_publications
+                   SET state=CASE WHEN attempt_count >= %s
+                          THEN CASE WHEN create_attempted THEN 'ambiguous' ELSE 'failed' END
+                          ELSE 'pending' END,
+                       lease_token=NULL,lease_until=NULL,error_code=%s,
+                       available_at=clock_timestamp()+%s*interval '1 second',
+                       finished_at=CASE WHEN attempt_count >= %s THEN clock_timestamp()
+                                       ELSE NULL END
+                   WHERE job_id=%s AND installation_id=%s AND repository_id=%s
+                     AND state='leased' AND lease_token=%s AND lease_until>clock_timestamp()""",
+                (max_attempts,error_code,delay_seconds,max_attempts,lease.job_id,
+                 lease.request.installation_id,lease.request.repository_id,lease.token),
             )
             return result.rowcount == 1

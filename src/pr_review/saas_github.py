@@ -68,6 +68,9 @@ class ScopedGitHub(GitHubClient):
                 or repo["full_name"].casefold() != self.job.repository_name.casefold()):
             raise StaleHeadError("Repository is not current or authorized")
 
+    def _required_permissions(self) -> dict[str, str]:
+        return {"contents": "read", "pull_requests": "read", "issues": "read"}
+
     async def _token(self, repository: str) -> str:
         self._check_repository_name(repository)
         async with self._auth_lock:
@@ -79,9 +82,7 @@ class ScopedGitHub(GitHubClient):
                 self.app_jwt(),
                 payload={
                     "repository_ids": [self.job.repository_id],
-                    "permissions": {
-                        "contents": "read", "pull_requests": "read", "issues": "read",
-                    },
+                    "permissions": self._required_permissions(),
                 },
             )
             try:
@@ -92,10 +93,13 @@ class ScopedGitHub(GitHubClient):
                         or expiry.timestamp() > time.time() + 7200):
                     raise ValueError("Invalid token")
                 permissions = response.get("permissions")
+                expected = self._required_permissions()
                 if (not isinstance(permissions, dict)
-                        or any(value != "read" for value in permissions.values())
-                        or not {"contents", "pull_requests", "issues"} <= permissions.keys()):
-                    raise ValueError("Installation token is not read-only")
+                        or any(permissions.get(name) != level for name, level in expected.items())
+                        or any(level != (expected.get(name) or
+                                         ("read" if name == "metadata" else None))
+                               for name, level in permissions.items())):
+                    raise ValueError("Installation token exceeds requested scope")
                 repositories = response.get("repositories")
                 if repositories is not None and (
                     not isinstance(repositories, list) or len(repositories) != 1
