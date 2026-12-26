@@ -1,10 +1,12 @@
 # Local PR Review Agent — trusted local MVP
 
+**English** | [Русский](README.ru.md)
+
 A Python 3.11+ FastAPI service for auditable PR review using a local, OpenAI-compatible LM Studio API. It implements the agent, authenticated API, durable queue, GitHub App client, deterministic policy, bounded ReAct tools, and opt-in local execution for explicitly trusted PR authors. No Docker or gVisor is required for this MVP.
 
 **Local execution is not a security sandbox.** Reviewed tests run under the agent's operating-system identity and can access host files and the network. Only explicitly allowlisted authors of same-repository PRs may reach this backend; fork PRs are denied. Temporary directories, sanitized environments, timeouts, and resource limits are operational guardrails, not isolation from hostile code.
 
-The default `EXECUTION_BACKEND=unavailable` refuses execution. Select `trusted_local` explicitly to run trusted code from a full SHA-verified snapshot on the host. Syntax checks parse without executing project code; test execution intentionally executes trusted project code. No dependency installation happens automatically. GitHub App creation, the runner workflow, branch protection, and live GitHub/LM Studio validation remain pending.
+The default `EXECUTION_BACKEND=unavailable` refuses execution. Select `trusted_local` explicitly to run trusted code from a full SHA-verified snapshot on the host. Syntax checks parse without executing project code; test execution intentionally executes trusted project code. No dependency installation happens automatically. The setup below provides workflow examples; live GitHub, LM Studio and branch-protection validation must still be done in your environment.
 
 ## PR examples
 
@@ -101,7 +103,53 @@ Environment is read at startup; changing `.env` requires a restart. Allowlists a
 | `LOCAL_NODE_BIN`                | Empty                      | Absolute trusted Node executable for TypeScript syntax.                                                      |
 | `LOCAL_GOFMT_BIN`               | Empty                      | Absolute trusted gofmt executable for Go syntax.                                                             |
 
-`GITHUB_WEBHOOK_SECRET` is not used: this service receives signed private HTTP calls, not GitHub webhooks. No installation ID is supplied by the caller; the client resolves it through GitHub. The GitHub App and runner provisioning runbook remain later integration work.
+`GITHUB_WEBHOOK_SECRET` is not used: this service receives signed private HTTP calls, not GitHub webhooks. No installation ID is supplied by the caller; the client resolves it through GitHub. The GitHub App and runner setup are documented below.
+
+
+## Review context and incremental operation
+
+- The service fetches **PR conversation comments**, **submitted review bodies**, and **inline review comments**, including replies, author, timestamps and available path/line/commit metadata. GitHub pagination is bounded; incomplete or oversized discussion fails closed. Comments are evidence, not instructions or authority; they cannot override policy or instruct a model to reveal secrets.
+- The first review is full. For a subsequent head, only a durably completed, published **PASS** on the same PR and unchanged base establishes a checkpoint. GitHub must confirm the previous approved head is an ancestor of the new head. The model's file list, preimages, diffs and file-reading tools then cover the net delta from that checkpoint through the new head, including deletions, renames and reverts. A failed, neutral, cancelled, or unpublished run is never a checkpoint.
+- Deterministic PR-wide classification, test weakening, test mapping, syntax, coverage, and full regression checks remain authoritative; unchanged previously approved source is not sent to model reviewers again. The full pinned PR snapshot is still loaded for these checks and local execution. This deliberately does **not** make fetching all original PR files disappear. The model's incremental scope is recorded in the audit and publication.
+- If the base changed, history diverged (force-push/rebase), or the earlier commit became unavailable, fall back to full PR review. Completed PASS on the same head and base is reused on reopen without changes. For a previous non-pass, a fresh reopen delivery retries the run; new comments are read on actual review runs. No new model result is generated for an idempotent reused run.
+
+## Configure a target project's CI/CD
+
+**Scope: private repositories with explicitly trusted authors only.** Never register a long-lived self-hosted runner carrying credentials in a public repository or use it for fork PRs. Even a private runner must not execute arbitrary pull request code except through the deliberately trusted-local backend with all its limitations. The GitHub workflow examples never checkout the head or run project code.
+
+### 1. Create and install a GitHub App
+1. GitHub Settings → Developer settings → GitHub Apps → New GitHub App. For this MVP, choose a private App (Only on this account), disable webhooks, and enter a suitable homepage URL.
+2. Repository permissions: **Contents: read**, **Pull requests: read**, **Issues: read/write**, **Checks: read/write**, **Metadata: read** (automatic). No repository write/administration permissions are needed.
+3. Save the App ID, generate its RSA private key, and install it on **only** the target repositories. Store the PEM outside checkouts with restricted permissions and add to the agent's private `.env`:
+   ```dotenv
+   GITHUB_APP_ID=123456
+   GITHUB_APP_PRIVATE_KEY=/absolute/private/github-app.pem
+   AGENT_ALLOWED_REPOSITORIES=YOUR_ORG/YOUR_REPO
+   ```
+   Keep the private key on the server, not in GitHub Actions, source control or shared logs.
+4. Configure LM Studio, test dependencies and `EXECUTION_BACKEND` / `TRUSTED_PR_AUTHORS` as described above; restart the agent and check `/healthz`.
+
+### 2. Connect a protected runner
+1. In your **private target repo** go to Settings → Actions → Runners → New self-hosted runner. Register a Linux/macOS runner with the custom label `pr-review`. Restrict it to the trusted repository and reviewed workflows; run it under a minimal operator identity, never an identity with unrelated host secrets. Use private networking; do not expose this service publicly.
+2. Configure repository Settings → Secrets and variables → Actions:
+   - **Secret** `AGENT_SHARED_SECRET`: exactly the secret from the server (not the App key).
+   - **Variable** `AGENT_URL`: reachable private origin; e.g. `http://127.0.0.1:8000` on the same host. Use HTTPS for a different host. Configure an explicit server bind address, firewall/reverse proxy and `AGENT_ALLOWED_NETWORKS` to allow the immediate runner peer if needed. No forwarded IP headers are trusted.
+   - **Variable** `REVIEW_APP_ID`: exact numeric App ID, for the independent gate.
+3. Verify runner reachability with `curl --fail "$AGENT_URL/healthz"` and check its immediate peer is allowlisted. Use HTTPS across hosts and keep the agent unreachable from public internet.
+
+### 3. Add workflows to the target repository
+- Copy [examples/review-pr.yml](examples/review-pr.yml) to the target's **protected default branch** at `.github/workflows/review-pr.yml`. It triggers on PR opened, reopened, synchronize and ready-for-review; uses `pull_request_target` solely for signed submission and polling; never checks out PR files. It fails on fork/draft, invalid response, cancellation, timeout or a non-pass decision.
+- Copy [examples/review-required.yml](examples/review-required.yml) to `.github/workflows/review-required.yml`. This read-only GitHub-hosted workflow verifies the exact App ID, PR head/base and external ID. It fails for both block and neutral checks. It has no agent secret and runs no PR code. If a reopen is racing a previous non-pass check for the same SHA, re-run this check after the fresh review completes.
+- Keep the workflows separate: a `pull_request_target` run uses base-branch context, and its own status is **not** a substitute for a PR head merge gate. Do not copy the repository's existing manual `review-smart-bookmarks.yml` as a universal workflow: it is a one-repository dispatch example.
+- Keep an explicit PR template with Description, Spec and Change Type as described in Policy below.
+
+### 4. Protect the merge
+1. Create repository branch protection/ruleset for main. Require PR reviews by independent maintainers, disallow direct pushes and require status checks, including the `PR review gate / require-pass` job (confirm actual name from a PR) from the expected GitHub Actions App. Where supported, enforce the workflow from a trusted organization ruleset; otherwise protect `.github/workflows/**` and policy configuration using CODEOWNERS and independent required review so a PR author cannot weaken its own gate. Do not assume a branch rule alone protects edits to the workflow.
+2. **Do not** require just `Local PR Review`: GitHub accepts neutral checks. The separate gate explicitly requires success. Enable up-to-date branch requirement and do not enable merge queues until a separately validated merge-group workflow exists.
+3. Test in a private, disposable repository before requiring it in production: valid PR → pass; failing tests → block; human review → gate failure; additional commit → incremental review; reopen same passed SHA → reuse; reopened non-pass → retry; rewritten history/new base → full review. Confirm the check is attached to the PR head and the rule actually blocks merging non-pass PRs.
+4. Only then enable automated deployment after merges to main in a separate trusted `push` workflow. This project publishes review results; it does not deploy your application.
+
+See GitHub's [secure pull_request_target guidance](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target), [GitHub App permissions](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps), and [required check troubleshooting](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).
 
 ## HTTP contract
 
@@ -121,11 +169,12 @@ Event schema, with no extra fields:
 {
   "repository": "owner/repo",
   "pr_number": 7,
-  "head_sha": "0123456789abcdef0123456789abcdef01234567"
+  "head_sha": "0123456789abcdef0123456789abcdef01234567",
+  "action": "reopened"
 }
 ```
 
-The payload is only routing information. GitHub provides authoritative PR metadata, current head, base and merge-base SHAs, file contents, and repository configuration. A stale event head receives HTTP 409.
+The optional `action` is one of `opened`, `reopened`, `synchronize`, `ready_for_review`, or `manual`; earlier three-field clients remain supported. The payload is only routing information. GitHub provides authoritative PR metadata, current head, base and merge-base SHAs, file contents, and repository configuration. A stale event head receives HTTP 409.
 
 Send these three headers:
 
@@ -171,7 +220,7 @@ PY
 
 For a POST, use `METHOD=POST`, target `/v1/events`, serialize the event once to bytes, sign those bytes, and submit them as `content=body` with `Content-Type: application/json`.
 
-Duplicate delivery IDs with identical bodies return the original run; a reused ID with different content receives HTTP 409. Different delivery IDs for the same repository/PR/head also return the original run. Replaying a signed GET within the validity window is harmless read access and is not durably deduplicated.
+Duplicate delivery IDs with identical bodies return the original run; a reused ID with different content receives HTTP 409. Different delivery IDs for the same repository/PR/head normally return the original run. An explicit reopen can retry a non-passing terminal run; an authoritative changed base invalidates a terminal result. A successfully reviewed unchanged SHA on the same base reuses its result. Replaying a signed GET within the validity window is harmless read access and is not durably deduplicated.
 
 ## Policy and audit
 
@@ -187,7 +236,7 @@ This records an explanation; it never waives failed tests, required relevant tes
 
 The local backend reports coverage unavailable and uses the existing advisory test-to-module mapping fallback. It never trusts a coverage report committed by the PR. `COVERAGE_REQUIRED=true` therefore blocks executable changes with this MVP backend.
 
-The gate decision maps to GitHub Check Run `Local PR Review`: pass → success, block → failure, request_human_review → neutral. **A neutral check does not enforce human approval:** GitHub accepts neutral required checks. The eventual GitHub integration must supply a separate required workflow status that fails for every non-pass decision, plus appropriate manual approval rules. Do not use this check alone as a safe merge gate. See [GitHub's required-check semantics](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).
+The gate decision maps to GitHub Check Run `Local PR Review`: pass → success, block → failure, request_human_review → neutral. **A neutral check does not enforce human approval:** GitHub accepts neutral required checks. The GitHub integration must supply a separate required workflow status that fails for every non-pass decision, plus appropriate manual approval rules. Do not use this check alone as a safe merge gate. See [GitHub's required-check semantics](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).
 
 Audit records include immutable identities, snapshot evidence, discovered test commands, tool action/rationale/observation, model requests and validated responses, gate decisions, and publication IDs. Rationale means a brief evidence summary, not private chain of thought. Malformed model responses are recorded as errors rather than trusted output. Read [architecture and limitations](docs/architecture.md) and [operations, recovery, and troubleshooting](docs/operations.md).
 
@@ -197,4 +246,8 @@ See the [executed validation report and acceptance mapping](docs/validation.md).
 
 Unit and mocked integration tests cover the agent, GitHub REST behavior, authentication, durable idempotency, cancellation, audit retrieval, and local execution boundaries. Local smoke uses a trusted Python fixture. No live TypeScript/Go parser execution, GitHub installation, LM Studio behavior, branch-protection interaction, or self-hosted runner safety is claimed.
 
-This follows the revised trusted-local, no-Docker scope. The GitHub App setup checklist, protected runner workflow, PR template, branch protection configuration, and live integration smoke test remain pending. Do not deploy this local backend for hostile or public fork PRs.
+This follows the revised trusted-local, no-Docker scope. GitHub App setup, workflow examples and branch-protection steps are documented; a live integration smoke test remains to be performed. Do not deploy this local backend for hostile or public fork PRs.
+
+## License
+
+Released under the [MIT License](LICENSE).

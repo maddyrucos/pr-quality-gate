@@ -113,8 +113,15 @@ class JobManager:
                 if current is None or current["status"] == "cancelled":
                     return
                 await self.store.audit(run_id, "started", {"attempt": run["attempts"]})
-                context = await self.github.fetch_context(
+                checkpoint = await self.store.previous_pass(
                     run["repository"], run["pr_number"], run["head_sha"]
+                )
+                kwargs = (
+                    {"previous_head": checkpoint["head_sha"], "previous_base": checkpoint["base_sha"]}
+                    if checkpoint else {}
+                )
+                context = await self.github.fetch_context(
+                    run["repository"], run["pr_number"], run["head_sha"], **kwargs
                 )
                 if run["result"] and run["base_sha"] != context.base_sha:
                     raise StaleHeadError("Base changed since the stored review")

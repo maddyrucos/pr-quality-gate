@@ -122,8 +122,10 @@ class FakeGitHub:
             return httpx.Response(
                 200, json={"total_count": len(self.checks), "check_runs": self.checks}
             )
+        if path.endswith("/reviews") and request.method == "GET":
+            return httpx.Response(200, json=[])
         if path.endswith("/comments") and request.method == "GET":
-            return httpx.Response(200, json=self.comments)
+            return httpx.Response(200, json=self.comments if "/issues/" in path else [])
         data = json.loads(request.content)
         if path.endswith("/check-runs") and request.method == "POST":
             self.checks.append({**data, "id": 11, "app": {"id": 123}})
@@ -161,7 +163,7 @@ def decision(value: Decision = Decision.PASS) -> ReviewDecision:
 
 
 def test_jwt_signature_and_claims(private_key: str) -> None:
-    github = GitHubClient("123", private_key, httpx.AsyncClient())
+    github = GitHubClient("123", private_key, httpx.AsyncClient(trust_env=False))
     parts = github.app_jwt().split(".")
     header, claims = (
         json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))) for part in parts[:2]
@@ -695,3 +697,103 @@ async def test_export_snapshot_rechecks_trusted_identity_after_blob_transfer(
         with pytest.raises(StaleHeadError, match="identity"):
             await GitHubClient("123", private_key, client).export_snapshot(snapshot_context)
     assert any("/git/blobs/" in request.url.path for request in fake.requests)
+
+
+class IncrementalGitHub(FakeGitHub):
+    def __init__(self, mode: str = "ancestor") -> None:
+        super().__init__()
+        self.mode = mode
+        self.snapshots.update({
+            ("module.py", OTHER): "x = 2\n",
+            ("second.py", BASE): "y = 0\n",
+            ("second.py", OTHER): "y = 0\n",
+            ("second.py", HEAD): "y = 1\n",
+        })
+        self.files.append({"filename": "second.py", "status": "modified", "patch": "diff"})
+        self.delta = [{"filename": "second.py", "status": "modified", "patch": "diff"}]
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith(f"/compare/{OTHER}...{HEAD}"):
+            self.requests.append(request)
+            if self.mode == "missing":
+                return httpx.Response(404, json={})
+            return httpx.Response(200, json={
+                "merge_base_commit": {"sha": OTHER if self.mode == "ancestor" else BASE},
+                "files": self.delta,
+            })
+        if request.method == "GET" and path.endswith("/issues/1/comments"):
+            self.requests.append(request)
+            page = int(request.url.params["page"])
+            count = 100 if page == 1 else 1
+            return httpx.Response(200, json=[
+                {"id": (page - 1) * 100 + i, "user": {"login": "reviewer"},
+                 "body": "Please check this", "created_at": "2026-01-01T00:00:00Z"}
+                for i in range(count)
+            ])
+        if path.endswith("/pulls/1/reviews"):
+            self.requests.append(request)
+            return httpx.Response(200, json=[
+                {"id": 200, "body": "Review summary", "state": "CHANGES_REQUESTED",
+                 "user": {"login": "reviewer"}, "submitted_at": "2026-01-01T00:01:00Z"}
+            ])
+        if path.endswith("/pulls/1/comments"):
+            self.requests.append(request)
+            return httpx.Response(200, json=[
+                {"id": 201, "body": "Inline note", "path": "second.py", "line": 1,
+                 "commit_id": HEAD, "user": {"login": "reviewer"},
+                 "created_at": "2026-01-01T00:02:00Z", "in_reply_to_id": 199}
+            ])
+        return super().__call__(request)
+
+
+async def test_incremental_delta_and_pr_comment_pagination(private_key: str) -> None:
+    fake = IncrementalGitHub()
+    async with httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(fake)
+    ) as client:
+        ctx = await GitHubClient("123", private_key, client).fetch_context(
+            REPO, 1, HEAD, previous_head=OTHER, previous_base=BASE,
+        )
+    assert ctx.review_base_sha == OTHER
+    assert {file.path for file in ctx.files} == {"module.py", "second.py"}
+    view = ctx.model_review_context()
+    assert [file.path for file in view.files] == ["second.py"]
+    assert view.files[0].before == "y = 0\n"
+    assert "module.py" not in view.base_diff
+    assert view.review_files is None
+    assert len(view.comments) == 103
+    assert view.comments[-2].state == "CHANGES_REQUESTED"
+    assert view.comments[-1].in_reply_to_id == 199
+    assert view.comments[-1].path == "second.py"
+
+
+@pytest.mark.parametrize("mode,prior_base", [("missing", BASE), ("diverged", BASE), ("ancestor", OTHER)])
+async def test_incremental_falls_back_to_full_on_rebase_or_base_move(
+    private_key: str, mode: str, prior_base: str
+) -> None:
+    fake = IncrementalGitHub(mode)
+    async with httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(fake)
+    ) as client:
+        ctx = await GitHubClient("123", private_key, client).fetch_context(
+            REPO, 1, HEAD, previous_head=OTHER, previous_base=prior_base,
+        )
+    assert ctx.review_base_sha is None
+    assert ctx.review_files is None
+    assert len(ctx.model_review_context().files) == 2
+
+
+async def test_incremental_comment_overflow_fails_closed(private_key: str) -> None:
+    from pr_review import github as adapter
+    fake = IncrementalGitHub()
+    old = adapter.MAX_COMMENT_BYTES
+    adapter.MAX_COMMENT_BYTES = 100
+    try:
+        async with httpx.AsyncClient(
+            base_url="https://api.github.com", transport=httpx.MockTransport(fake)
+        ) as client:
+            with pytest.raises(GitHubError, match="discussion exceeds"):
+                await GitHubClient("123", private_key, client).fetch_context(REPO, 1, HEAD)
+    finally:
+        adapter.MAX_COMMENT_BYTES = old

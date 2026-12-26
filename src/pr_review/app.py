@@ -139,11 +139,11 @@ def create_app(
         # Serializing authoritative admission prevents reordered deliveries from cancelling a newer head.
         async with manager.lock(payload.repository, payload.pr_number):
             try:
-                head = await app.state.github.current_head(payload.repository, payload.pr_number)
+                head, base = await app.state.github.current_identity(payload.repository, payload.pr_number)
                 if payload.head_sha != head:
                     raise HTTPException(409, "Event head is stale")
                 run, created, cancelled = await store.enqueue(
-                    payload, request.state.delivery, request.state.body_digest, config.max_queue
+                    payload, request.state.delivery, request.state.body_digest, config.max_queue, base
                 )
             except GitHubError:
                 raise HTTPException(503, "GitHub authentication/context unavailable") from None

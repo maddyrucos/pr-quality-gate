@@ -15,7 +15,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, TypeVar
 
-from .models import Event, run_key
+from .models import Decision, Event, ReviewDecision, run_key
 from .redaction import Redactor
 
 T = TypeVar("T")
@@ -69,7 +69,7 @@ class Store:
         await self._call(initialize)
 
     async def enqueue(
-        self, event: Event, delivery: str, digest: str, limit: int
+        self, event: Event, delivery: str, digest: str, limit: int, current_base: str | None = None
     ) -> tuple[dict[str, Any], bool, list[str]]:
         def enqueue(db: sqlite3.Connection) -> tuple[dict[str, Any], bool, list[str]]:
             db.execute("BEGIN IMMEDIATE")
@@ -87,10 +87,52 @@ class Store:
                 (event.repository, event.pr_number, event.head_sha),
             ).fetchone()
             if existing:
+                # A repeated delivery stays idempotent. Explicit reopen may retry a
+                # failed/non-passing head; a changed base invalidates old results.
+                active = existing["status"] in {"queued", "running", "publishing"}
+                passed = (
+                    existing["status"] == "completed" and existing["result"]
+                    and ReviewDecision.model_validate_json(existing["result"]).decision == Decision.PASS
+                )
+                base_changed = (
+                    current_base is not None and existing["base_sha"] is not None
+                    and current_base != existing["base_sha"]
+                )
+                restart = not active and (
+                    base_changed or (event.action == "reopened" and not passed)
+                    or existing["status"] == "cancelled"
+                )
+                superseded: list[str] = []
+                if restart:
+                    queued = db.execute(
+                        "SELECT COUNT(*) FROM runs WHERE status IN ('queued','running','publishing')"
+                    ).fetchone()[0]
+                    superseded = [row[0] for row in db.execute(
+                        "SELECT id FROM runs WHERE repository=? AND pr_number=? "
+                        "AND status IN ('queued','running','publishing')",
+                        (event.repository, event.pr_number),
+                    )]
+                    if queued - len(superseded) >= limit:
+                        raise QueueFull("Queue is at capacity")
+                    for previous in superseded:
+                        db.execute("UPDATE runs SET status='cancelled', updated=? WHERE id=?",
+                                   (time.time(), previous))
+                        self._insert_audit(db, previous, "cancelled", {"superseded_by": existing["id"]})
+                    db.execute(
+                        "UPDATE runs SET status='queued', updated=?, attempts=0, result=NULL, "
+                        "error=NULL, publication=NULL, base_sha=NULL, available=0 WHERE id=?",
+                        (time.time(), existing["id"]),
+                    )
+                    self._insert_audit(db, existing["id"], "reenqueued", event.model_dump())
                 db.execute(
                     "INSERT INTO deliveries VALUES (?,?,?)", (delivery, digest, existing["id"])
                 )
-                return dict(existing), False, []
+                if restart:
+                    db.commit()
+                    for identifier in [existing["id"], *superseded]:
+                        self._mirror(db, identifier)
+                    existing = db.execute("SELECT * FROM runs WHERE id=?", (existing["id"],)).fetchone()
+                return dict(existing), restart, superseded
             queued = db.execute(
                 "SELECT COUNT(*) FROM runs WHERE status IN ('queued','running','publishing')"
             ).fetchone()[0]
@@ -142,6 +184,21 @@ class Store:
                 (repository, number, head),
             ).fetchone()
             return dict(row) if row else None
+
+        return await self._call(find)
+
+    async def previous_pass(self, repository: str, number: int, head: str) -> dict[str, Any] | None:
+        """Only published, completed PASS runs may establish a review checkpoint."""
+        def find(db: sqlite3.Connection) -> dict[str, Any] | None:
+            for row in db.execute(
+                "SELECT * FROM runs WHERE repository=? AND pr_number=? AND head_sha!=? "
+                "AND status='completed' AND result IS NOT NULL AND publication IS NOT NULL "
+                "AND base_sha IS NOT NULL ORDER BY updated DESC",
+                (repository, number, head),
+            ):
+                if ReviewDecision.model_validate_json(row["result"]).decision == Decision.PASS:
+                    return dict(row)
+            return None
 
         return await self._call(find)
 

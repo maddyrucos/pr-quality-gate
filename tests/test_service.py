@@ -89,12 +89,15 @@ class FakeGitHub:
         self.secret_in_context = False
         self.auth_error = False
 
-    async def current_head(self, repository, number):
+    async def current_identity(self, repository, number):
         if self.auth_error:
             raise GitHubError("Authentication failed")
-        return self.head
+        return self.head, "a" * 40
 
-    async def fetch_context(self, repository, number, expected):
+    async def current_head(self, repository, number):
+        return (await self.current_identity(repository, number))[0]
+
+    async def fetch_context(self, repository, number, expected, **kwargs):
         self.fetches.append(expected)
         if expected != self.head:
             raise StaleHeadError("Authoritative head changed")
@@ -529,3 +532,24 @@ async def test_failed_worker_is_visible_in_health(tmp_path):
         response = await client.get("/healthz")
         assert response.status_code == 503
         assert "worker unavailable" in response.json()["detail"]
+
+
+async def test_checkpoint_only_published_completed_pass_and_reopen_retry(tmp_path):
+    store = Store(tmp_path, Redactor([]))
+    await store.initialize()
+    initial, _, _ = await store.enqueue(event(), "d-1", "hash-1", 10)
+    await store.update(initial["id"], status="completed", base_sha="a"*40,
+                       result=ReviewDecision(decision=Decision.PASS, gates=[]).model_dump_json(),
+                       publication='{"check_id":1,"comment_id":2}')
+    second, _, _ = await store.enqueue(event(NEW_HEAD), "d-2", "hash-2", 10)
+    await store.update(second["id"], status="completed", base_sha="a"*40,
+                       result=ReviewDecision(decision=Decision.HUMAN, gates=[]).model_dump_json(),
+                       publication='{"check_id":3,"comment_id":4}')
+    prior = await store.previous_pass("org/repo", 7, "d"*40)
+    assert prior["head_sha"] == HEAD
+    retry, created, _ = await store.enqueue(
+        event(NEW_HEAD).model_copy(update={"action":"reopened"}), "d-3", "hash-3", 10, "a"*40
+    )
+    assert created and retry["id"] == second["id"]
+    assert retry["status"] == "queued" and retry["result"] is None
+    assert (await store.previous_pass("org/repo", 7, NEW_HEAD))["head_sha"] == HEAD

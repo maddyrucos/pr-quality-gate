@@ -495,3 +495,44 @@ async def test_unexpected_execution_exception_never_audits_partial_pass():
         await run(agent)
     assert records[-1][0] == "decision"
     assert records[-1][1]["decision"] == Decision.BLOCK
+
+
+async def test_incremental_model_tools_scope_and_comments():
+    from pr_review.models import PRComment
+
+    ctx = context()
+    ctx.review_base_sha = "c" * 40
+    ctx.review_files = [ChangedFile(
+        path="src/widget.py", status="modified", before="def widget():\n    return 0\n",
+        after=ctx.files[0].after, patch="delta",
+    )]
+    ctx.comments = [PRComment(id=1, kind="inline", author="reviewer", body="A PR concern")]
+    agent, _, llm, _, _ = build(ctx)
+    old_intent, old_review, old_complete = llm.evaluate_intent, llm.review, llm.complete
+
+    def assert_model_scope(view):
+        assert [file.path for file in view.files] == ["src/widget.py"]
+        assert view.comments[0].body == "A PR concern"
+        assert view.review_base_sha == "c" * 40
+        assert view.review_files is None
+
+    async def evaluate(scope):
+        assert_model_scope(scope)
+        return await old_intent(scope)
+
+    async def review(kind, scope):
+        assert_model_scope(scope)
+        return await old_review(kind, scope)
+
+    async def complete(messages, tools=None):
+        data = json.loads(messages[1]["content"])
+        assert [file["path"] for file in data["context"]["files"]] == ["src/widget.py"]
+        assert data["context"]["comments"][0]["body"] == "A PR concern"
+        return await old_complete(messages, tools)
+
+    llm.evaluate_intent, llm.review, llm.complete = evaluate, review, complete
+    assert (await run(agent)).decision == Decision.PASS  # full PR test mapping preserved
+    assert [file["path"] for file in await agent._files()] == ["src/widget.py"]
+    assert (await agent._diff())["base_diff"] == "delta"
+    with pytest.raises(ToolError, match="outside"):
+        await agent._read("tests/test_widget.py", "head")

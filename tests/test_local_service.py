@@ -19,8 +19,8 @@ class SnapshotGitHub(FakeGitHub):
         self.mode = mode
         self.exports = 0
 
-    async def fetch_context(self, repository, number, expected):
-        ctx = await super().fetch_context(repository, number, expected)
+    async def fetch_context(self, repository, number, expected, **kwargs):
+        ctx = await super().fetch_context(repository, number, expected, **kwargs)
         ctx.author = "outsider" if self.mode == "untrusted" else "maintainer"
         ctx.head_repository = "fork/repo" if self.mode == "fork" else repository
         if self.mode == "syntax":

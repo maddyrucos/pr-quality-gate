@@ -18,7 +18,7 @@ import time
 import unicodedata
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx
@@ -27,11 +27,12 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from pr_review.analysis import ignored_reason
 from pr_review.execution_models import RepositorySnapshot, SnapshotFile, snapshot_digest
-from pr_review.models import ChangedFile, Decision, PRContext, ReviewDecision
+from pr_review.models import ChangedFile, Decision, PRComment, PRContext, ReviewDecision
 
 MAX_FILE_BYTES = 512_000
 MAX_CONTEXT_BYTES = 4_000_000
 MAX_RESPONSE_BYTES = 8_000_000
+MAX_COMMENT_BYTES = 64_000
 MAX_SNAPSHOT_FILES = 2_000
 MAX_SNAPSHOT_BYTES = 20_000_000
 SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -262,8 +263,13 @@ class GitHubClient:
         )
         return result
 
+    async def current_identity(self, repository: str, pr_number: int) -> tuple[str, str]:
+        pr = await self._pr(repository, pr_number)
+        return _sha(pr["head"]["sha"]), _sha(pr["base"]["sha"])
+
     async def current_head(self, repository: str, pr_number: int) -> str:
-        return _sha((await self._pr(repository, pr_number))["head"]["sha"])
+        head, _ = await self.current_identity(repository, pr_number)
+        return head
 
     async def _compare(self, repository: str, base: str, head: str, token: str) -> dict[str, Any]:
         data: dict[str, Any] = await self._request(
@@ -450,12 +456,17 @@ class GitHubClient:
             digest=snapshot_digest(files),
         )
 
-    async def fetch_context(self, repository: str, pr_number: int, expected_head: str) -> PRContext:
+    async def fetch_context(
+        self, repository: str, pr_number: int, expected_head: str,
+        *, previous_head: str | None = None, previous_base: str | None = None,
+    ) -> PRContext:
         """Fetch bounded snapshots at immutable SHAs; reject stale and incomplete input.
 
         before/patch represent merge-base -> head, as GitHub's PR view does. base_diff
         is rebuilt from the union of both sides of a divergent branch, so it actually
         represents base SHA -> head SHA rather than GitHub compare's merge-base diff.
+        A separately verified ancestor checkpoint narrows only model-visible review;
+        deterministic PR-wide policy, syntax and regression tests still use full context.
         """
         pr = await self._pr(repository, pr_number)
         head, base = _sha(pr["head"]["sha"]), _sha(pr["base"]["sha"])
@@ -471,10 +482,29 @@ class GitHubClient:
             raise GitHubError("Inconsistent comparison snapshots")
         if pr.get("changed_files") != len(merge_comparison["files"]):
             raise GitHubError("PR file list is incomplete")
+        incremental: dict[str, Any] | None = None
+        review_base: str | None = None
+        if previous_head and previous_base == base and previous_head != head:
+            previous_head = _sha(previous_head)
+            # If GitHub no longer knows the earlier SHA after a force push, fall
+            # back to a complete review. Other upstream errors fail closed.
+            candidate = await self._request(
+                "GET", f"/repos/{repository}/compare/{previous_head}...{head}", token,
+                params={"per_page": 1}, allow_missing=True,
+            )
+            if candidate is not None:
+                if not isinstance(candidate, dict):
+                    raise GitHubError("Invalid checkpoint comparison")
+                if _sha(candidate["merge_base_commit"]["sha"]) == previous_head:
+                    candidate_files = candidate.get("files")
+                    if not isinstance(candidate_files, list) or len(candidate_files) >= 300:
+                        raise GitHubError("Checkpoint comparison is incomplete")
+                    incremental, review_base = candidate, previous_head
         # Contents follows symlinks. Verify Git modes and blob identities from
         # immutable trees instead of trusting Contents' reported type alone.
         trees: dict[str, dict[str, dict[str, Any]]] = {}
-        for revision in dict.fromkeys((base, head, merge)):
+        revisions = (base, head, merge) if review_base is None else (base, head, merge, review_base)
+        for revision in dict.fromkeys(revisions):
             tree = await self._request(
                 "GET", f"/repos/{repository}/git/trees/{revision}", token, params={"recursive": "1"}
             )
@@ -525,37 +555,38 @@ class GitHubClient:
                     raise GitHubError("PR context exceeds size limit")
             return cache[key]
 
-        files: list[ChangedFile] = []
-        direct_paths: set[str] = set()
-        for item in merge_comparison["files"]:
-            path, status = _path(item["filename"]), item["status"]
-            if status not in {"added", "modified", "removed", "renamed"}:
-                raise GitHubError("Unsupported GitHub file status")
-            previous = _path(item["previous_filename"]) if status == "renamed" else None
-            old_path = previous or path
-            direct_paths.update((old_path, path))
-            before, old_binary = (
-                ("", False) if status == "added" else await content(old_path, merge)
-            )
-            after, new_binary = ("", False) if status == "removed" else await content(path, head)
-            binary = old_binary or new_binary or Path(path).suffix.lower() in BINARY_SUFFIXES
-            if not binary and "patch" not in item:
-                raise GitHubError("GitHub omitted a text patch; review would be incomplete")
-            # Rebuild complete patches from verified snapshots: GitHub patches may truncate.
-            files.append(
-                ChangedFile(
-                    path=path,
-                    status=status,
-                    previous_path=previous,
-                    patch="" if binary else _diff(path, before, after),
-                    before=before,
-                    after=after,
-                    binary=binary,
-                    added_lines=[] if binary else _added_lines(before, after),
+        async def changed_files(
+            items: list[dict[str, Any]], revision: str,
+        ) -> tuple[list[ChangedFile], set[str]]:
+            files: list[ChangedFile] = []
+            paths: set[str] = set()
+            for item in items:
+                path, status = _path(item["filename"]), item["status"]
+                if status not in {"added", "modified", "removed", "renamed"}:
+                    raise GitHubError("Unsupported GitHub file status")
+                previous = _path(item["previous_filename"]) if status == "renamed" else None
+                old_path = previous or path
+                paths.update((old_path, path))
+                before, old_binary = (
+                    ("", False) if status == "added" else await content(old_path, revision)
                 )
-            )
-        for file in files:
-            file.ignored_reason = ignored_reason(file)
+                after, new_binary = ("", False) if status == "removed" else await content(path, head)
+                binary = old_binary or new_binary or Path(path).suffix.lower() in BINARY_SUFFIXES
+                if not binary and "patch" not in item:
+                    raise GitHubError("GitHub omitted a text patch; review would be incomplete")
+                file = ChangedFile(
+                    path=path, status=status, previous_path=previous,
+                    patch="" if binary else _diff(path, before, after), before=before, after=after,
+                    binary=binary, added_lines=[] if binary else _added_lines(before, after),
+                )
+                file.ignored_reason = ignored_reason(file)
+                files.append(file)
+            return files, paths
+
+        files, direct_paths = await changed_files(merge_comparison["files"], merge)
+        review_files: list[ChangedFile] | None = None
+        if incremental is not None and review_base is not None:
+            review_files, _ = await changed_files(incremental["files"], review_base)
         if merge != base:
             reverse = await self._compare(repository, head, base, token)
             for item in reverse["files"]:
@@ -616,8 +647,13 @@ class GitHubClient:
                     linked_spec = issue_body
         if len(body) + len(linked_spec) > 100_000:
             raise GitHubError("PR specification exceeds size limit")
-        if await self.current_head(repository, pr_number) != head:
-            raise StaleHeadError("PR head changed during fetch")
+        comments = await self._review_comments(repository, pr_number, token)
+        current = await self._pr(repository, pr_number)
+        if (
+            _sha(current["head"]["sha"]) != head or _sha(current["base"]["sha"]) != base
+            or current.get("state", "open") != "open"
+        ):
+            raise StaleHeadError("PR head/base or state changed during fetch")
         return PRContext(
             repository=repository,
             pr_number=pr_number,
@@ -634,7 +670,43 @@ class GitHubClient:
             draft=bool(pr.get("draft", False)),
             author=(pr.get("user") or {}).get("login"),
             head_repository=(pr.get("head", {}).get("repo") or {}).get("full_name"),
+            comments=comments,
+            review_base_sha=review_base,
+            review_files=review_files,
         )
+
+    async def _review_comments(self, repo: str, number: int, token: str) -> list[PRComment]:
+        """Get discussion, submitted review bodies, and inline threads, as untrusted evidence."""
+        comments: list[PRComment] = []
+        size = 0
+        sources: tuple[tuple[Literal["discussion", "review", "inline"], str], ...] = (
+            ("discussion", f"/repos/{repo}/issues/{number}/comments"),
+            ("review", f"/repos/{repo}/pulls/{number}/reviews"),
+            ("inline", f"/repos/{repo}/pulls/{number}/comments"),
+        )
+        for kind, path in sources:
+            for item in await self._pages(path, token):
+                if not isinstance(item, dict):
+                    raise GitHubError("Invalid PR comment")
+                comment = PRComment(
+                    id=item["id"],
+                    kind=kind,
+                    author=(item.get("user") or {}).get("login"),
+                    body=item.get("body") or "",
+                    created_at=item.get("created_at") or item.get("submitted_at"),
+                    updated_at=item.get("updated_at"),
+                    state=item.get("state") if kind == "review" else None,
+                    path=item.get("path") if kind == "inline" else None,
+                    line=item.get("line") if kind == "inline" else None,
+                    original_line=item.get("original_line") if kind == "inline" else None,
+                    commit_id=item.get("commit_id"),
+                    in_reply_to_id=item.get("in_reply_to_id") if kind == "inline" else None,
+                )
+                size += len(comment.model_dump_json().encode())
+                if size > MAX_COMMENT_BYTES:
+                    raise GitHubError("PR discussion exceeds bounded context; human review required")
+                comments.append(comment)
+        return sorted(comments, key=lambda comment: (comment.created_at or "", comment.kind, comment.id))
 
     async def _pages(self, path: str, token: str, key: str | None = None) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
@@ -747,6 +819,11 @@ def render_decision(context: PRContext, decision: ReviewDecision) -> str:
     lines = [
         f"## Local PR review: {decision.decision.value}",
         f"Commit: `{context.head_sha}` (base `{context.base_sha}`).",
+        *(
+            [f"Incremental model review from `{context.review_base_sha}`; "
+             "deterministic policy and regression checks cover the whole PR."]
+            if context.review_base_sha else ["Full PR model review."]
+        ),
         "",
         "### Gates",
     ]

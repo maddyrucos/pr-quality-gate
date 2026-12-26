@@ -1,0 +1,102 @@
+# Copy to .github/workflows/review-pr.yml in a PRIVATE, trusted target repository.
+# Never give untrusted PRs access to this runner or checkout/execute head code here.
+name: PR review submission
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+permissions: {}
+concurrency:
+  group: pr-review-${{ github.repository }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  submit:
+    runs-on: [self-hosted, pr-review]
+    timeout-minutes: 40
+    steps:
+      - name: Submit and wait for private agent
+        shell: bash
+        env:
+          REPOSITORY: ${{ github.repository }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ACTION: ${{ github.event.action }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
+          AGENT_URL: ${{ vars.AGENT_URL }}
+          AGENT_SHARED_SECRET: ${{ secrets.AGENT_SHARED_SECRET }}
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, hmac, json, os, re, time, urllib.error, urllib.request, uuid
+          from urllib.parse import urlsplit
+
+          repo, number, sha = (os.environ[k] for k in ("REPOSITORY", "NUMBER", "HEAD_SHA"))
+          action = os.environ["ACTION"]
+          if repo != os.environ["HEAD_REPOSITORY"] or os.environ["IS_DRAFT"] == "true":
+              raise SystemExit("Fork or draft PR requires a separate human review")
+          if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+              raise SystemExit("Invalid repository identity")
+          if not re.fullmatch(r"[1-9][0-9]{0,8}", number) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+              raise SystemExit("Invalid PR number or head SHA")
+          secret = os.environ["AGENT_SHARED_SECRET"].encode()
+          if len(secret) < 32:
+              raise SystemExit("Configure AGENT_SHARED_SECRET")
+          origin = os.environ["AGENT_URL"].rstrip("/")
+          parsed = urlsplit(origin)
+          if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+              or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment):
+              raise SystemExit("AGENT_URL must be an HTTP(S) origin")
+          if parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+              raise SystemExit("Use HTTPS for non-loopback agent access")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+          deadline = time.monotonic() + 2100
+          def call(method, target, body=b"", delivery=None):
+              delivery = delivery or uuid.uuid4().hex
+              for attempt in range(3):
+                  timestamp = str(int(time.time()))
+                  signed = f"{timestamp}\n{delivery}\n{method}\n{target}\n".encode() + body
+                  signature = hmac.new(secret, signed, hashlib.sha256).hexdigest()
+                  request = urllib.request.Request(origin + target,
+                      data=body if method == "POST" else None, method=method, headers={
+                      "Content-Type": "application/json", "X-Agent-Timestamp": timestamp,
+                      "X-GitHub-Delivery": delivery, "X-Hub-Signature-256": "sha256=" + signature,
+                  })
+                  try:
+                      with client.open(request, timeout=20) as response:
+                          return response.status, json.loads(response.read(4_000_000))
+                  except urllib.error.HTTPError as error:
+                      if error.code not in {429, 502, 503, 504} or attempt == 2:
+                          raise SystemExit(f"Agent returned HTTP {error.code}")
+                  except (urllib.error.URLError, TimeoutError):
+                      if attempt == 2:
+                          raise SystemExit("Agent unreachable from this runner")
+                  time.sleep(2 ** attempt)
+
+          body = json.dumps(dict(repository=repo, pr_number=int(number), head_sha=sha,
+                                 action=action), separators=(",", ":")).encode()
+          expected = hashlib.sha256(f"{repo}:{number}:{sha}".encode()).hexdigest()[:32]
+          status, accepted = call("POST", "/v1/events", body)
+          if status != 202 or accepted.get("run_id") != expected:
+              raise SystemExit("Agent did not acknowledge the expected run")
+          print(f"Agent accepted PR #{number} at {sha}, run {expected}")
+          while time.monotonic() < deadline:
+              _, row = call("GET", f"/v1/runs/{expected}")
+              if row.get("head_sha") != sha or row.get("repository") != repo or row.get("pr_number") != int(number):
+                  raise SystemExit("Agent returned a different review identity")
+              state = row.get("status")
+              if state == "completed":
+                  result = json.loads(row.get("result") or "{}")
+                  if result.get("decision") != "pass" or not row.get("publication"):
+                      raise SystemExit("Review did not pass; see authenticated audit and PR comment")
+                  print("Review passed and was published.")
+                  break
+              if state in {"failed", "cancelled"}:
+                  raise SystemExit(f"Review {state}")
+              if state not in {"queued", "running", "publishing"}:
+                  raise SystemExit("Unexpected review status")
+              time.sleep(10)
+          else:
+              raise SystemExit("Timed out waiting for review")
+          PY
