@@ -1,7 +1,7 @@
 # Copy to .github/workflows/review-required.yml in the trusted target project.
 # Enforce this workflow from trusted configuration (required workflow ruleset,
 # or protect workflow edits with CODEOWNERS and independent review).
-# Optional diagnostic only. Require the trusted submission workflow instead.
+# Optional diagnostic only. Require Local PR Review from the installed review GitHub App instead.
 # No checkout, no private agent secrets, no self-hosted runner.
 name: PR review gate
 on:

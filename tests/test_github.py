@@ -132,6 +132,8 @@ class FakeGitHub:
             return httpx.Response(201, json=self.checks[-1])
         if "/check-runs/" in path and request.method == "PATCH":
             self.checks[0].update(data)
+            if data.get("status") == "in_progress":
+                self.checks[0]["conclusion"] = None
             return httpx.Response(200, json=self.checks[0])
         if path.endswith("/comments") and request.method == "POST":
             self.comments.append({**data, "id": 12, "performed_via_github_app": {"id": 123}})
@@ -841,3 +843,42 @@ async def test_comment_publish_failure_cannot_create_success_check(private_key: 
         assert fake.checks[0]["external_id"].endswith(
             f":{BASE}:{context().discussion_fingerprint()}"
         )
+
+
+async def test_pending_supersedes_existing_success_and_reconciles_check(private_key: str) -> None:
+    fake = FakeGitHub()
+    async with httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(fake)
+    ) as client:
+        github = GitHubClient("123", private_key, client)
+        original = await github.fetch_context(REPO, 1, HEAD)
+        await github.publish("first", original, decision())
+        assert fake.checks[0]["conclusion"] == "success"
+        fake.body += "\nChanged requirement"
+        head, base, fingerprint = await github.review_identity(REPO, 1)
+        pending = await github.mark_pending(REPO, 1, head, base, fingerprint)
+        assert pending == 11 and len(fake.checks) == 1
+        assert fake.checks[0]["status"] == "in_progress"
+        assert fake.checks[0]["conclusion"] is None
+        assert fake.checks[0]["external_id"].endswith(fingerprint)
+        with pytest.raises(StaleHeadError):
+            await github.publish("first", original, decision())
+        assert fake.checks[0]["status"] == "in_progress"
+        updated = await github.fetch_context(REPO, 1, HEAD)
+        await github.publish("second", updated, decision(Decision.HUMAN))
+        assert fake.checks[0]["status"] == "completed"
+        assert fake.checks[0]["conclusion"] == "failure"
+
+
+async def test_first_pending_check_is_on_exact_head(private_key: str) -> None:
+    fake = FakeGitHub()
+    async with httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(fake)
+    ) as client:
+        github = GitHubClient("123", private_key, client)
+        head, base, fingerprint = await github.review_identity(REPO, 1)
+        assert await github.mark_pending(REPO, 1, head, base, fingerprint) == 11
+        assert fake.checks[0]["head_sha"] == HEAD
+        assert fake.checks[0]["status"] == "in_progress"
+        assert await github.mark_pending(REPO, 1, head, base, fingerprint) == 11
+        assert len(fake.checks) == 1

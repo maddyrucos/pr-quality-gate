@@ -766,6 +766,54 @@ class GitHubClient:
     async def _pages(self, path: str, token: str, key: str | None = None) -> list[dict[str, Any]]:
         return [item async for item in self._page_items(path, token, key)]
 
+    async def mark_pending(
+        self, repository: str, number: int, head: str, base: str, fingerprint: str,
+    ) -> int:
+        """Invalidate an earlier App-owned result on this exact head before admission ACK."""
+        async with self._publish_lock:
+            if await self.review_identity(repository, number) != (head, base, fingerprint):
+                raise StaleHeadError("Refusing to queue a superseded review")
+            token = await self._token(repository)
+            reconciliation_id = "local-pr-review:" + hashlib.sha256(
+                run_key(repository, number, head).encode()
+            ).hexdigest()
+            checks = await self._pages(
+                f"/repos/{repository}/commits/{head}/check-runs", token, "check_runs"
+            )
+            existing = [
+                item for item in checks
+                if (item.get("external_id") == reconciliation_id
+                    or str(item.get("external_id", "")).startswith(reconciliation_id + ":"))
+                and str((item.get("app") or {}).get("id")) == self.app_id
+            ]
+            if len(existing) > 1:
+                raise GitHubError("Duplicate review publications require operator reconciliation")
+            payload: dict[str, Any] = {
+                "name": "Local PR Review", "status": "in_progress",
+                "external_id": f"{reconciliation_id}:{base}:{fingerprint}",
+                "output": {
+                    "title": "PR review in progress",
+                    "summary": "A fresh authoritative review has been admitted. Do not merge yet.",
+                },
+            }
+            if existing:
+                check = await self._request(
+                    "PATCH", f"/repos/{repository}/check-runs/{existing[0]['id']}",
+                    token, payload=payload,
+                )
+            else:
+                payload["head_sha"] = head
+                check = await self._request(
+                    "POST", f"/repos/{repository}/check-runs", token, payload=payload,
+                )
+            if (check.get("status") != "in_progress"
+                or check.get("conclusion") is not None
+                or check.get("external_id") != payload["external_id"]
+                or check.get("head_sha") != head
+                or str((check.get("app") or {}).get("id")) != self.app_id):
+                raise GitHubError("GitHub did not confirm the pending review check")
+            return int(check["id"])
+
     async def publish(
         self, run_id: str, context: PRContext, decision: ReviewDecision
     ) -> dict[str, int]:
@@ -849,6 +897,12 @@ class GitHubClient:
                 check = await self._request(
                     "POST", f"/repos/{repo}/check-runs", token, payload=payload
                 )
+            if (check.get("status") != "completed"
+                or check.get("conclusion") != conclusion
+                or check.get("head_sha") != context.head_sha
+                or check.get("external_id") != external_id
+                or str((check.get("app") or {}).get("id")) != self.app_id):
+                raise GitHubError("GitHub did not confirm the exact completed review check")
             return {"check_id": int(check["id"]), "comment_id": int(comment["id"])}
 
 

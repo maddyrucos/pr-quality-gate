@@ -146,6 +146,17 @@ def create_app(
                     payload, request.state.delivery, request.state.body_digest, config.max_queue, base,
                     fingerprint, manager.policy_fingerprint
                 )
+                # The PR lock fences publishing and guarantees 202 is returned only
+                # after the App-owned head check is no longer a completed success.
+                # A replay of an old delivery must never invalidate a newer check.
+                if (run["status"] in {"queued", "running", "publishing"}
+                    and (run["head_sha"], run["base_sha"], run["fingerprint"])
+                    == (head, base, fingerprint)
+                    and run["policy_fingerprint"] == manager.policy_fingerprint):
+                    check_id = await app.state.github.mark_pending(
+                        payload.repository, payload.pr_number, head, base, fingerprint
+                    )
+                    await store.audit(run["id"], "pending_check", {"check_id": check_id})
             except GitHubError:
                 raise HTTPException(503, "GitHub authentication/context unavailable") from None
             except ReplayError:

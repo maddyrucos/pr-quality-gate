@@ -1,5 +1,7 @@
 # Copy to .github/workflows/review-pr.yml in a PRIVATE, trusted target repository.
 # Never give untrusted PRs access to this runner or checkout/execute head code here.
+# This submission job is NOT a required status: pull_request_target runs on the base SHA.
+# Require Local PR Review from the installed review GitHub App on PR head SHA.
 name: PR review submission
 on:
   pull_request_target:

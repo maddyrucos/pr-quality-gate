@@ -86,6 +86,7 @@ class FakeGitHub:
         self.attempted_publications = []
         self.publications = []
         self.fail_publications = 0
+        self.pending_checks = []
         self.secret_in_context = False
         self.auth_error = False
 
@@ -112,6 +113,11 @@ class FakeGitHub:
         if self.secret_in_context:
             context.body += "\nOperational note: " + SECRET
         return context
+
+    async def mark_pending(self, repository, number, head, base, fingerprint):
+        assert await self.review_identity(repository, number) == (head, base, fingerprint)
+        self.pending_checks.append((head, base, fingerprint))
+        return 100
 
     async def publish(self, run_id, context, decision):
         if context.head_sha != self.head:
@@ -607,3 +613,35 @@ async def test_verified_run_rejects_stale_context_and_accepts_new_generation(tmp
         assert (await verify(old, "verify-3")).status_code == 409
         assert (await verify(new, "verify-4")).json() == {"verified": True, "run_id": new}
         assert len(models) == 2
+
+
+async def test_fresh_same_head_admission_marks_pending_before_ack(tmp_path):
+    sandbox = FakeSandbox()
+    async with service(tmp_path, sandbox=sandbox) as (app, client, gh, _, _):
+        first = await submit(client)
+        old = first.json()["run_id"]
+        await wait_status(app.state.store, old)
+        assert len(gh.pending_checks) == 1
+        duplicate = await submit(client, delivery="same-context")
+        assert duplicate.json()["run_id"] == old
+        assert len(gh.pending_checks) == 1
+
+        # A discussion change at the same SHA must mark the App head check
+        # pending in the admission path, before any second review can complete.
+        sandbox.hold_heads.add(HEAD)
+        gh.secret_in_context = True
+        newer = await submit(client, delivery="new-context")
+        assert newer.status_code == 202
+        successor = newer.json()["run_id"]
+        assert successor != old
+        assert len(gh.pending_checks) == 2
+        assert gh.pending_checks[0][0] == gh.pending_checks[1][0] == HEAD
+        assert gh.pending_checks[0][2] != gh.pending_checks[1][2]
+        assert len(gh.publications) == 1
+        # Replaying the original authenticated delivery is audit-idempotent
+        # and cannot overwrite the freshly pending check.
+        assert (await submit(client)).json()["run_id"] == old
+        assert len(gh.pending_checks) == 2
+        sandbox.release.set()
+        await wait_status(app.state.store, successor)
+        assert len(gh.publications) == 2
