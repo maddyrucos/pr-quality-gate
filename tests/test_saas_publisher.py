@@ -17,6 +17,7 @@ from psycopg.rows import dict_row  # noqa: E402
 from test_github import BASE, HEAD, OTHER, REPO  # noqa: E402
 from test_saas_worker import FakeModel, HostedGitHub, job, run_worker  # noqa: E402
 
+from pr_review.models import discussion_fingerprint  # noqa: E402
 from pr_review.redaction import Redactor  # noqa: E402
 from pr_review.saas_publisher import (  # noqa: E402
     CHECK_NAME,
@@ -49,12 +50,12 @@ class PublishingGitHub(HostedGitHub):
             self.requests.append(req)
             assert json.loads(req.content) == {
                 "repository_ids": [22],
-                "permissions": {"checks": "write", "pull_requests": "read"},
+                "permissions": {"checks": "write", "pull_requests": "read", "issues": "read"},
             }
             return httpx.Response(201, json={
                 "token": "installation-secret",
                 "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
-                "permissions": {"checks": "write", "pull_requests": "read", "metadata": "read"},
+                "permissions": {"checks": "write", "pull_requests": "read", "issues": "read", "metadata": "read"},
                 "repositories": [{"id": 22}],
             })
         if path.endswith("/check-runs"):
@@ -82,7 +83,9 @@ class PublishingGitHub(HostedGitHub):
             if self.lose_response:
                 raise httpx.ReadTimeout("response lost", request=req)
             return httpx.Response(201, json=saved)
-        assert "/contents/" not in path and "/comments" not in path
+        assert "/contents/" not in path
+        if "/comments" in path:
+            assert req.method == "GET"
         return super().__call__(req)
 
 
@@ -92,6 +95,10 @@ def report(item):
         "verification": {"syntax":"not_run","tests":"not_run","coverage":"not_run",
                          "ci":"not_verified","merge_decision":"not_provided"},
         "head_sha":item.head_sha, "base_sha":item.base_sha,
+        "discussion_fingerprint": discussion_fingerprint(
+            "Change", HostedGitHub().body, "", False, "contributor", REPO, []
+        ),
+        "review_scope":"full", "review_base_sha":None,
         "test_weakening":[],
         "reviews":{
             "security":{"findings":[], "summary":"Do not ping @someone\n```\nsk-"+"x"*24},
@@ -294,3 +301,29 @@ async def test_publisher_adapter_rejects_enforcing_check_even_if_called_directly
         with pytest.raises(GitHubError, match="outside advisory publisher scope"):
             await scoped._request("POST",f"/repos/{REPO}/issues/1/comments","installation-secret")
     assert not github.requests
+
+
+async def test_discussion_changed_before_publish_is_skipped(db,key):
+    queue = PostgresQueue(db,10,10)
+    queue.initialize()
+    reviewed(queue)
+    github = PublishingGitHub()
+    github.comments = [{"id": 42,"body":"New concern","user":{"login":"reviewer"}}]
+    assert await publish(queue,github,key)
+    assert publication(db)["state"] == "skipped"
+    assert not github.created
+
+
+def test_new_discussion_at_same_sha_gets_distinct_outbox(db):
+    queue = PostgresQueue(db,10,10)
+    queue.initialize()
+    reviewed(queue)
+    item = job()
+    queue.enqueue(item)
+    lease = queue.claim()
+    assert lease
+    revised = report(item)
+    revised["discussion_fingerprint"] = "f"*64
+    assert queue.finish(lease,"done",report=revised)
+    with psycopg.connect(db) as conn:
+        assert conn.execute("SELECT count(*) FROM saas_advisory_publications").fetchone()[0] == 2

@@ -1,11 +1,13 @@
 """Durable, bounded local workers. Exactly one process owns a data directory."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
 from collections import defaultdict
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from .agent import ReviewAgent
@@ -34,6 +36,16 @@ class JobManager:
         self.workers: list[asyncio.Task[None]] = []
         self.wakeup = asyncio.Event()
         self.stopping = False
+        # Include trusted policy/model settings and the installed review code.
+        # Operators must bump REVIEW_POLICY_REVISION when changing model weights
+        # or toolchain contents in-place under the same name/path.
+        names = {"shared_secret", "github_private_key", "data_dir"}
+        material = settings.model_dump_json(exclude=names)
+        digest = hashlib.sha256(material.encode())
+        for path in sorted(Path(__file__).parent.glob("*.py")):
+            digest.update(path.name.encode())
+            digest.update(path.read_bytes())
+        self.policy_fingerprint = digest.hexdigest()
 
     def lock(self, repository: str, number: int) -> asyncio.Lock:
         return self.locks[f"{repository}:{number}"]
@@ -113,12 +125,27 @@ class JobManager:
                 if current is None or current["status"] == "cancelled":
                     return
                 await self.store.audit(run_id, "started", {"attempt": run["attempts"]})
-                context = await self.github.fetch_context(
+                checkpoint = await self.store.previous_pass(
                     run["repository"], run["pr_number"], run["head_sha"]
                 )
+                kwargs = (
+                    {"previous_head": checkpoint["head_sha"], "previous_base": checkpoint["base_sha"],
+                     "previous_fingerprint": checkpoint["fingerprint"]}
+                    if checkpoint and checkpoint.get("policy_fingerprint") == self.policy_fingerprint else {}
+                )
+                context = await self.github.fetch_context(
+                    run["repository"], run["pr_number"], run["head_sha"], **kwargs
+                )
+                fingerprint = context.discussion_fingerprint()
+                if (run.get("fingerprint") is not None and run["fingerprint"] != fingerprint
+                    or run.get("base_sha") is not None and run["base_sha"] != context.base_sha
+                    or run.get("policy_fingerprint") is not None and
+                        run["policy_fingerprint"] != self.policy_fingerprint):
+                    raise StaleHeadError("Review context or policy changed since admission")
                 if run["result"] and run["base_sha"] != context.base_sha:
                     raise StaleHeadError("Base changed since the stored review")
-                await self.store.update(run_id, base_sha=context.base_sha)
+                await self.store.update(run_id, base_sha=context.base_sha, fingerprint=fingerprint,
+                                        policy_fingerprint=self.policy_fingerprint)
                 await self.store.audit(run_id, "snapshot", context.model_dump())
                 if run["result"]:
                     decision = ReviewDecision.model_validate_json(run["result"])

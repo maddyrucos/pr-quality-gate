@@ -156,7 +156,9 @@ async def test_webhook_to_advisory_result(db, key):
         assert client.post("/webhooks/github", content=body, headers=headers(body)).status_code == 202
     queue = PostgresQueue(db, 100, 100)
     github, model = HostedGitHub(), FakeModel()
+    github.comments = [{"id": 51, "body": "Please review authorization", "user": {"login": "reviewer"}}]
     assert await run_worker(queue, github, model, key)
+    assert "Please review authorization" in model.calls[0]["messages"][1]["content"]
     row = stored(db)
     assert row["status"] == "done"
     report = row["result"]
@@ -170,7 +172,9 @@ async def test_webhook_to_advisory_result(db, key):
     assert report["base_sha"] == BASE and report["head_sha"] == HEAD
     assert len(model.calls) == 2
     assert len([r for r in github.requests if r.method == "POST"]) == 1
-    assert not any("check-runs" in r.url.path or "comments" in r.url.path for r in github.requests)
+    assert not any("check-runs" in r.url.path for r in github.requests)
+    assert all(r.method == "GET" for r in github.requests if "comments" in r.url.path)
+    assert any("comments" in r.url.path for r in github.requests)
     assert not await run_worker(queue, github, model, key)
 
 
@@ -253,3 +257,54 @@ def test_worker_config_requires_opt_in_and_safe_endpoint(key):
     ):
         with pytest.raises(ValidationError):
             WorkerSettings(**(cfg | patch))
+
+
+async def test_discussion_changes_during_review_discard_result(db, key):
+    queue = PostgresQueue(db,10,10)
+    queue.initialize()
+    queue.enqueue(job())
+    github = HostedGitHub()
+
+    def change_discussion():
+        github.comments.append({"id": 42,"body":"New review concern","user":{"login":"reviewer"}})
+
+    model = FakeModel(after_call=change_discussion)
+    assert await run_worker(queue,github,model,key)
+    assert len(model.calls) == 1
+    assert stored(db)["result"]["status"] == "superseded"
+
+
+async def test_incremental_hosted_review_uses_scoped_checkpoint(db, key):
+    queue = PostgresQueue(db,10,10)
+    queue.initialize()
+    queue.enqueue(job())
+    assert await run_worker(queue,HostedGitHub(),FakeModel(),key)
+
+    class IncrementalGitHub(HostedGitHub):
+        def __init__(self):
+            super().__init__()
+            self.head = OTHER
+            self.files.append({"filename":"delta.py","status":"added","patch":"@@ -0,0 +1 @@\n+y = 3"})
+            self.snapshots[("module.py",OTHER)] = "x = 2\n"
+            self.snapshots[("delta.py",OTHER)] = "y = 3\n"
+
+        def __call__(self, req):
+            if req.url.path.endswith(f"/compare/{HEAD}...{OTHER}"):
+                self.requests.append(req)
+                return httpx.Response(200,json={
+                    "merge_base_commit":{"sha":HEAD},"files":[self.files[1]],
+                })
+            return super().__call__(req)
+
+    next_job = replace(job(),head_sha=OTHER)
+    queue.enqueue(next_job)
+    model = FakeModel()
+    assert await run_worker(queue,IncrementalGitHub(),model,key)
+    assert len(model.calls) == 2
+    for call in model.calls:
+        ctx = json.loads(call["messages"][1]["content"])["untrusted_pr"]
+        assert [item["path"] for item in ctx["files"]] == ["delta.py"]
+    with psycopg.connect(db,row_factory=dict_row) as conn:
+        result = conn.execute("SELECT result FROM saas_webhook_jobs WHERE head_sha=%s",(OTHER,)).fetchone()["result"]
+        assert result["review_scope"] == "incremental"
+        assert result["review_base_sha"] == HEAD

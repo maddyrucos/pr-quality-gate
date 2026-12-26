@@ -39,7 +39,7 @@ uv run --locked --extra saas uvicorn pr_review.saas_app:create_app --factory \
 curl -fsS http://127.0.0.1:8001/healthz
 ```
 
-The application applies schema versions 1 (ingress), 2 (advisory worker), and 3 (publication outbox) under a PostgreSQL
+The application applies schema versions 1 (ingress), 2 (advisory worker), 3 (publication outbox), and 4 (discussion identity) under a PostgreSQL
 transaction advisory lock. It needs schema creation privileges on an isolated
 database/schema for first startup. Do not point it at the old agent database.
 Production migrations should use a separate migration role before a public
@@ -140,6 +140,14 @@ cache. It rechecks current PR open/draft state, base and head SHA before
 fetching, before each model call and again before result persistence. A
 superseded or unauthorized job stores only a non-review status. API/inference
 failures retry without raw source, exception arguments or credentials in logs.
+The shared PR context includes discussion comments, submitted reviews, inline comments and
+explicitly linked same-repository specifications. The worker stores a SHA-256 discussion
+fingerprint and rechecks it before and after each model review. A prior completed advisory
+checkpoint is looked up only within the same installation, repository, PR and base SHA;
+the shared GitHub adapter verifies its ancestry and unchanged discussion before exposing
+only the delta to the model. Otherwise the review falls back to the full PR. Static test
+weakening still inspects the full PR. Advice explains whether the model saw the entire PR
+or a delta, and does not claim cumulative findings across prior runs.
 The worker uses a short lease and fenced completion; interrupted inference may
 be retried and therefore billed again. It cannot promise exactly-once model
 requests, nor atomic validity across an external GitHub update and database
@@ -167,7 +175,8 @@ All processes must use the same schema/code version; stop older replicas before
 applying a newer schema version. Older binaries intentionally refuse unknown
 schema versions. A migration backfills eligible stored advisory results into
 the publication outbox, but nothing is published until the publisher is
-explicitly configured and launched.
+explicitly configured and launched. Reports created before version 4 without a discussion
+fingerprint cannot be published; request a fresh review.
 
 ### Optional publisher: AI advisory review
 
@@ -175,7 +184,7 @@ Only enable publication after the pilot owner has authorized posting an
 advisory check on that installation's PRs. Configure the **same GitHub App ID**
 and an operator-managed key for the publisher process, with a separate
 installation allowlist and explicit publication opt-in. The App needs Checks
-write and Pull requests read. No comments, PR writes or Contents write.
+write, Pull requests read and Issues read. No comment writes, PR writes or Contents write.
 
 ```bash
 export SAAS_PUBLISHER_GITHUB_APP_ID='<same-app-numeric-id>'
@@ -196,8 +205,7 @@ uv run --locked --extra saas python -m pr_review.saas_publisher
 | `SAAS_PUBLISHER_POLL_SECONDS` | Idle polling delay | 2 |
 
 Unlike the model worker, the publisher requests a repository-scoped token
-with Checks write and Pull requests read only (plus GitHub's Metadata read).
-Its adapter cannot fetch source, post comments or create a success/failure
+with Checks write, Pull requests read and Issues read (plus GitHub's Metadata read). It reads the PR discussion and linked issue for current identity, but its adapter cannot fetch source, post comments or create a success/failure
 check. The App's private key itself can authorize every permission granted
 to that App, even when separate keys are configured: this is **token-level
 separation**, not a strong credential isolation boundary. Production should
@@ -206,8 +214,8 @@ and exposes narrowly scoped tokens, and separate database roles.
 
 A durable outbox is written in the same transaction as the successful
 advisory report. One publication is allowed per immutable
-installation/repository/PR/base/head snapshot. The publisher checks current
-installation, repository, PR and both SHAs again; the check's head SHA is
+installation/repository/PR/base/head/discussion-fingerprint snapshot. The publisher checks current
+installation, repository, PR, both SHAs and the discussion fingerprint again; the check's head SHA is
 immutable, and its summary identifies the base. It creates a **neutral**
 check with clear findings counts and bounded, sanitized advice.
 **GitHub can count neutral as passing a required status. Never configure
@@ -247,8 +255,7 @@ retention/receipt archiving, abuse protection, daily model-spend limits,
 monitoring and billing. The current allowlist is operator-managed and jobs
 for unapproved installations are left queued; do not expose this to arbitrary
 public installations. Queue admission limits concurrent backlog, not spend
-or lifetime storage. The existing pinned review fetches a full PR snapshot;
-incremental reviewer context is a separate enhancement. Before public publication, add authenticated customer controls, observability and operational reconciliation procedures. Keep advisory checks separate from enforcement. A real merge gate requires trusted CI
+or lifetime storage. Incremental model context still fetches a full pinned PR snapshot for deterministic static analysis. Before public publication, add authenticated customer controls, observability and operational reconciliation procedures. Keep advisory checks separate from enforcement. A real merge gate requires trusted CI
 evidence or safe isolated execution; never reuse `trusted_local` for customers.
 
 ### Tests
@@ -263,7 +270,7 @@ SAAS_TEST_DATABASE_URL='postgresql://localhost/pr_gate_saas_test' \
 The PostgreSQL tests create/drop separate test schemas; the test role needs
 schema creation privileges. They skip unless the test DSN is supplied.
 Coverage includes an actual HTTP-to-PostgreSQL admission, restart deduplication,
-concurrent claims, quotas, lease recovery, tenant-scoped completion fencing, v1→v2 migration, real HTTP-to-queue-to-advisory processing with mocked GitHub/model HTTP, stale PR rejection, bounded retry exhaustion, publication outbox/lease fencing and lost GitHub check-create response reconciliation without duplicate POST.
+concurrent claims, quotas, lease recovery, tenant-scoped completion fencing, schema upgrades through v4, real HTTP-to-queue-to-advisory processing with mocked GitHub/model HTTP, stale PR/discussion rejection, scoped checkpoint delta review, bounded retry exhaustion, publication outbox/lease fencing and lost GitHub check-create response reconciliation without duplicate POST.
 
 ## Русский
 
@@ -287,7 +294,7 @@ Check **AI advisory review** на проверенном SHA. Ни один пр
 `uv sync --locked --extra dev --extra saas`. Обязательные переменные:
 `SAAS_DATABASE_URL` (DSN) и `GITHUB_WEBHOOK_SECRET` (от 32 символов).
 `EXECUTION_BACKEND` должен оставаться `unavailable`. Приложение применяет
-миграции 1, 2 и 3 под транзакционной блокировкой PostgreSQL; для первой
+миграции 1, 2, 3 и 4 под транзакционной блокировкой PostgreSQL; для первой
 инициализации необходимы права создания объектов в отдельной схеме.
 Не используй базу и секреты старого локального агента. Не коммить DSN и секреты.
 
@@ -333,7 +340,7 @@ PostgreSQL обеспечивает атомарное добавление, в�
 обработку кода выбранным провайдером. Редактирование секретов эвристическое
 и не гарантирует обнаружение всех секретов. Ключи worker не нужны ingress.
 
-Worker сверяет ID установки (и активность), выпускает короткоживущий токен
+Worker получает обсуждение PR (включая тела ревью, inline-комментарии и явно связанные спецификации), сохраняет SHA-256 отпечаток и сверяет его перед и после LLM-вызовов. Предыдущая успешная проверка ищется строго внутри той же установки, репозитория, PR и базового SHA; при подтверждённом предке и неизменном обсуждении LLM видит только дельту. Иначе анализируется весь PR. Статический анализ ослабления тестов всегда использует полный снимок; отчёт о дельте не является накопленным итогом всех проверок. Worker сверяет ID установки (и активность), выпускает короткоживущий токен
 только на конкретный ID репозитория и проверяет права на чтение. Он проверяет
 актуальные ID, состояние PR и SHA базы/головы до получения контекста,
 до каждого LLM-вызова и перед сохранением. При изменении PR результат
@@ -353,13 +360,13 @@ Worker сверяет ID установки (и активность), выпу�
 `SAAS_PUBLISHER_ALLOWED_INSTALLATION_IDS`,
 `SAAS_ADVISORY_PUBLICATION_APPROVED=true`. Подробнее в английской таблице.
 Токен publisher ограничен конкретным ID репозитория и правами Checks write,
-Pull requests read; код и комментарии он не читает и не пишет.
+Pull requests read и Issues read; обсуждение читает для сверки отпечатка, но исходный код не загружает, комментарии не публикует.
 Разделение здесь на уровне токенов: приватный ключ самого GitHub App
 позволяет получить все выданные приложению права. До публичного запуска
 нужен отдельный доверенный token broker, без ключей App в LLM-worker.
 
 В одной транзакции с готовым результатом создаётся запись outbox, уникальная
-для установки, репозитория, PR и пары SHA базы/головы. Publisher повторно
+для установки, репозитория, PR, пары SHA базы/головы и отпечатка обсуждения. Publisher повторно
 проверяет актуальность и создаёт GitHub Check **AI advisory review**
 с заключением neutral и явно пишет, что CI, тесты, синтаксис и покрытие
 не проверялись. **Не добавлять этот Check в обязательные статусы**:
@@ -378,8 +385,7 @@ GitHub может считать neutral успешной обязательно
 удаления репозитория, повтор пропущенных событий и изменений базы,
 онбординг и авторизацию клиентов, доступ к результатам и удаление данных
 по установкам, ограничение расхода модели, мониторинг и оплату. Пока
-работаем по полному PR-снимку; инкрементальная обработка — отдельная
-доработка. Не открывать ingress любым установкам: неразрешённые задачи
+загружается полный PR-снимок для статического анализа, а LLM-контекст при подтверждённой контрольной точке сужается до дельты. Не открывать ingress любым установкам: неразрешённые задачи
 останутся в очереди. Активный лимит очереди не ограничивает расходы и
 долговременное хранение.
 

@@ -19,6 +19,7 @@ class Settings(StrictModel):
     data_dir: Path = Path("./var")
     llm_base_url: str = "http://localhost:1234/v1"
     llm_model: str = "Gemma-4-E4B"
+    review_policy_revision: str = "1"
     github_app_id: str = ""
     github_private_key: str = ""
     github_api_url: str = "https://api.github.com"
@@ -78,6 +79,7 @@ class Settings(StrictModel):
             "data_dir": "AGENT_DATA_DIR",
             "llm_base_url": "LLM_BASE_URL",
             "llm_model": "LLM_MODEL",
+            "review_policy_revision": "REVIEW_POLICY_REVISION",
             "github_app_id": "GITHUB_APP_ID",
             "github_api_url": "GITHUB_API_URL",
             "public_url": "AGENT_PUBLIC_URL",

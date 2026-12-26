@@ -113,7 +113,13 @@ class AdvisoryWorker:
         item = lease.request
         github = self.github_factory(item)
         await github.revalidate()
-        context = await github.fetch_context(item.repository_name, item.pr_number, item.head_sha)
+        previous = await asyncio.to_thread(self.queue.prior_review, item)
+        context = await github.fetch_context(
+            item.repository_name, item.pr_number, item.head_sha,
+            previous_head=previous[0] if previous else None,
+            previous_base=previous[1] if previous else None,
+            previous_fingerprint=previous[2] if previous else None,
+        )
         if not context.complete:
             raise GitHubError("PR context incomplete")
         if context.draft or context.head_sha != item.head_sha or context.base_sha != item.base_sha:
@@ -121,14 +127,27 @@ class AdvisoryWorker:
         # No model tools, shell, sandbox, test runner or external publication.
         weakening = await asyncio.to_thread(analyze_test_diff, context.files)
         llm = self.llm_factory()
-        await github.revalidate()
-        security = await llm.review("security", context)
-        await github.revalidate()
-        bug = await llm.review("bug", context)
-        await github.revalidate()
+        fingerprint = context.discussion_fingerprint()
+        model_context = context.model_review_context()
+
+        async def verify_current() -> None:
+            await github.revalidate()
+            if await github.review_identity(item.repository_name, item.pr_number) != (
+                item.head_sha, item.base_sha, fingerprint
+            ):
+                raise StaleHeadError("PR discussion changed")
+
+        await verify_current()
+        security = await llm.review("security", model_context)
+        await verify_current()
+        bug = await llm.review("bug", model_context)
+        await verify_current()
         return {
             "type": "advisory", "status": "reviewed", "verification": dict(_SCOPE),
             "head_sha": item.head_sha, "base_sha": item.base_sha,
+            "discussion_fingerprint": fingerprint,
+            "review_scope": "incremental" if context.review_base_sha else "full",
+            "review_base_sha": context.review_base_sha,
             "test_weakening": [finding.model_dump() for finding in weakening],
             "reviews": {"security": security.model_dump(), "bug": bug.model_dump()},
         }

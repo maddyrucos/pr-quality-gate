@@ -7,6 +7,7 @@ outcomes are reconciled by external ID, never by blindly creating another check.
 import asyncio
 import logging
 import os
+import re
 import unicodedata
 from collections.abc import Callable
 from pathlib import Path
@@ -30,7 +31,7 @@ class ScopedCheckPublisher(ScopedGitHub):
     """Separate per-job check-write token; no Contents, Issues or comments writes."""
 
     def _required_permissions(self) -> dict[str, str]:
-        return {"checks": "write", "pull_requests": "read"}
+        return {"checks": "write", "pull_requests": "read", "issues": "read"}
 
     async def _request(
         self,
@@ -47,8 +48,14 @@ class ScopedCheckPublisher(ScopedGitHub):
         allowed_gets = {
             base, base + "/installation", f"{base}/pulls/{self.job.pr_number}",
             f"{base}/commits/{self.job.head_sha}/check-runs",
+            f"{base}/issues/{self.job.pr_number}/comments",
+            f"{base}/pulls/{self.job.pr_number}/comments",
+            f"{base}/pulls/{self.job.pr_number}/reviews",
         }
-        if not ((method == "GET" and path in allowed_gets)
+        # The shared discussion fingerprint may include an explicitly linked
+        # issue in the same repository; no other repository or source reads.
+        linked_issue = re.fullmatch(re.escape(base) + r"/issues/[1-9][0-9]*", path)
+        if not ((method == "GET" and (path in allowed_gets or linked_issue))
                 or (method == "POST" and path in {mint, base + "/check-runs"})):
             raise GitHubError("Endpoint is outside advisory publisher scope")
         if method == "POST" and path == base + "/check-runs":
@@ -136,8 +143,17 @@ def advisory_summary(lease: PublicationLease, redactor: Redactor) -> str:
     if (not isinstance(report, dict) or report.get("type") != "advisory"
             or report.get("status") != "reviewed" or report.get("verification") != expected
             or report.get("head_sha") != lease.request.head_sha
-            or report.get("base_sha") != lease.request.base_sha):
+            or report.get("base_sha") != lease.request.base_sha
+            or not isinstance(report.get("discussion_fingerprint"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", report["discussion_fingerprint"])
+            or not isinstance(report.get("review_scope"), str)
+            or report["review_scope"] not in {"full", "incremental"}):
         raise ValueError("Stored result is not an immutable advisory report")
+    review_base = report.get("review_base_sha")
+    if ((report["review_scope"] == "incremental" and
+         (not isinstance(review_base, str) or not re.fullmatch(r"[0-9a-f]{40}", review_base)))
+            or (report["review_scope"] == "full" and review_base is not None)):
+        raise ValueError("Invalid stored advisory review scope")
     try:
         reviews = report["reviews"]
         if not isinstance(reviews, dict) or set(reviews) != {"security", "bug"}:
@@ -159,6 +175,8 @@ def advisory_summary(lease: PublicationLease, redactor: Redactor) -> str:
         "",
         f"Head SHA: `{lease.request.head_sha}`",
         f"Base SHA: `{lease.request.base_sha}`",
+        (f"Model review scope: delta since reviewed commit `{review_base}`."
+         if review_base else "Model review scope: full PR."),
         "",
         f"Security findings: {len(security.findings)}",
         f"Bug findings: {len(bug.findings)}",
@@ -262,13 +280,21 @@ class AdvisoryPublisher:
             summary = advisory_summary(lease, self.redactor)
             async with asyncio.timeout(self.timeout_seconds):
                 github = self.github_factory(lease.request)
-                await github.revalidate()
+                async def verify_current() -> None:
+                    await github.revalidate()
+                    item = lease.request
+                    if await github.review_identity(item.repository_name, item.pr_number) != (
+                        item.head_sha, item.base_sha, lease.report["discussion_fingerprint"]
+                    ):
+                        raise StaleHeadError("PR discussion changed")
+
+                await verify_current()
                 check_id = await github.find_check(external_id)
                 if check_id is None:
                     if attempted:
                         await self._retry(lease, "reconciliation_pending")
                         return True
-                    await github.revalidate()
+                    await verify_current()
                     # A second owner may reconcile, never POST after intent
                     # has been committed, even if the first owner crashes.
                     if not await asyncio.to_thread(self.queue.mark_check_create_attempted, lease):
