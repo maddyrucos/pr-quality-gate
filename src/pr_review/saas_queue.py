@@ -1,6 +1,7 @@
 """PostgreSQL-backed ingress queue for a single GitHub App.
 
-No repository content or credentials are stored. Workers are not started here.
+Webhook bodies and credentials are not stored. Completed advisory results may contain
+redacted evidence; workers are separate processes.
 """
 
 from collections.abc import Iterator
@@ -11,6 +12,7 @@ from uuid import UUID, uuid4
 
 import psycopg
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 # A stable, application-specific advisory lock serializes short admission
 # transactions, including quota checks, across all ingress replicas.
@@ -48,6 +50,16 @@ CREATE INDEX IF NOT EXISTS saas_jobs_tenant_idx ON saas_webhook_jobs
 """
 
 
+_WORKER_SCHEMA = """
+ALTER TABLE saas_webhook_jobs
+    ADD COLUMN attempt_count integer NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    ADD COLUMN available_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    ADD COLUMN result jsonb,
+    ADD COLUMN error_code text,
+    ADD COLUMN finished_at timestamptz;
+"""
+
+
 class DeliveryConflict(Exception):
     """Authenticated delivery identifier was reused with a different body."""
 
@@ -81,6 +93,7 @@ class Lease:
     job_id: UUID
     request: ReviewRequest
     token: UUID
+    attempt: int = 1
 
 
 class PostgresQueue:
@@ -110,11 +123,14 @@ class PostgresQueue:
             )""")
             applied = conn.execute("SELECT version FROM saas_schema_migrations").fetchall()
             versions = {row["version"] for row in applied}
-            if versions - {1}:
+            if versions - {1, 2} or (2 in versions and 1 not in versions):
                 raise RuntimeError("Unsupported hosted ingress schema version")
             if 1 not in versions:
                 conn.execute(_SCHEMA)
                 conn.execute("INSERT INTO saas_schema_migrations (version) VALUES (1)")
+            if 2 not in versions:
+                conn.execute(_WORKER_SCHEMA)
+                conn.execute("INSERT INTO saas_schema_migrations (version) VALUES (2)")
 
     def healthy(self) -> None:
         with self._connection() as conn:
@@ -169,43 +185,92 @@ class PostgresQueue:
             )
             return Admission(job_id, False)
 
-    def claim(self, lease_seconds: int = 60) -> Lease | None:
+    def claim(
+        self,
+        lease_seconds: int = 60,
+        max_attempts: int = 3,
+        allowed_installations: tuple[int, ...] | None = None,
+    ) -> Lease | None:
         """Internal worker contract, never exposed by the ingress HTTP service."""
-        if not 1 <= lease_seconds <= 3600:
-            raise ValueError("Invalid lease duration")
+        if not 1 <= lease_seconds <= 3600 or not 1 <= max_attempts <= 5:
+            raise ValueError("Invalid lease duration or attempt limit")
+        if allowed_installations is not None and not allowed_installations:
+            raise ValueError("Worker installation allowlist must not be empty")
+        allowed = list(allowed_installations) if allowed_installations is not None else None
         token = uuid4()
         with self._connection() as conn:
+            # Final attempt may die before acknowledging; expire exhausted work.
+            conn.execute(
+                """UPDATE saas_webhook_jobs SET status='failed', lease_token=NULL,
+                   lease_until=NULL, error_code='attempt_limit', finished_at=clock_timestamp()
+                   WHERE attempt_count >= %s
+                     AND (%s::bigint[] IS NULL OR installation_id = ANY(%s::bigint[]))
+                     AND (status='queued' OR (status='leased' AND lease_until <= clock_timestamp()))""",
+                (max_attempts, allowed, allowed),
+            )
             row = conn.execute(
                 """WITH chosen AS (
                     SELECT id FROM saas_webhook_jobs
-                    WHERE status = 'queued'
-                       OR (status = 'leased' AND lease_until <= clock_timestamp())
+                    WHERE attempt_count < %s
+                      AND (%s::bigint[] IS NULL OR installation_id = ANY(%s::bigint[]))
+                      AND ((status = 'queued' AND available_at <= clock_timestamp())
+                       OR (status = 'leased' AND lease_until <= clock_timestamp()))
                     ORDER BY received_at, id
                     LIMIT 1 FOR UPDATE SKIP LOCKED
                 )
                 UPDATE saas_webhook_jobs AS j
-                SET status='leased', lease_token=%s,
+                SET status='leased', lease_token=%s, attempt_count=attempt_count+1,
                     lease_until=clock_timestamp() + %s * interval '1 second'
                 FROM chosen WHERE j.id = chosen.id
-                RETURNING j.*""", (token, lease_seconds),
+                RETURNING j.*""", (max_attempts, allowed, allowed, token, lease_seconds),
             ).fetchone()
             if row is None:
                 return None
             request = ReviewRequest(**{
                 name: row[name] for name in ReviewRequest.__dataclass_fields__
             })
-            return Lease(row["id"], request, token)
+            return Lease(row["id"], request, token, row["attempt_count"])
 
-    def finish(self, lease: Lease, outcome: Literal["done", "failed"]) -> bool:
+    def finish(
+        self,
+        lease: Lease,
+        outcome: Literal["done", "failed"],
+        *,
+        report: dict[str, Any] | None = None,
+    ) -> bool:
         """Fence stale workers and prevent cross-tenant/repository completion."""
         if outcome not in ("done", "failed"):
             raise ValueError("Invalid outcome")
         with self._connection() as conn:
             result = conn.execute(
-                """UPDATE saas_webhook_jobs SET status=%s, lease_token=NULL, lease_until=NULL
+                """UPDATE saas_webhook_jobs SET status=%s, lease_token=NULL, lease_until=NULL,
+                   finished_at=clock_timestamp(), result=%s, error_code=NULL
                    WHERE id=%s AND installation_id=%s AND repository_id=%s
                      AND status='leased' AND lease_token=%s AND lease_until > clock_timestamp()""",
-                (outcome, lease.job_id, lease.request.installation_id,
-                 lease.request.repository_id, lease.token),
+                (outcome, Jsonb(report) if report is not None else None, lease.job_id,
+                 lease.request.installation_id, lease.request.repository_id, lease.token),
+            )
+            return result.rowcount == 1
+
+    def retry(
+        self, lease: Lease, *, error_code: str, max_attempts: int, delay_seconds: int
+    ) -> bool:
+        """Atomically reschedule a leased job, or mark its final failed attempt."""
+        if not 1 <= max_attempts <= 5 or not 0 <= delay_seconds <= 3600:
+            raise ValueError("Invalid retry policy")
+        if error_code not in {"github_unavailable", "llm_unavailable", "timeout", "worker_error"}:
+            raise ValueError("Invalid retry error code")
+        with self._connection() as conn:
+            result = conn.execute(
+                """UPDATE saas_webhook_jobs
+                   SET status=CASE WHEN attempt_count >= %s THEN 'failed' ELSE 'queued' END,
+                       lease_token=NULL, lease_until=NULL, error_code=%s,
+                       available_at=clock_timestamp() + %s * interval '1 second',
+                       finished_at=CASE WHEN attempt_count >= %s THEN clock_timestamp()
+                                       ELSE NULL END
+                   WHERE id=%s AND installation_id=%s AND repository_id=%s
+                     AND status='leased' AND lease_token=%s AND lease_until > clock_timestamp()""",
+                (max_attempts, error_code, delay_seconds, max_attempts, lease.job_id,
+                 lease.request.installation_id, lease.request.repository_id, lease.token),
             )
             return result.rowcount == 1

@@ -1,7 +1,6 @@
 """Integration suite: SAAS_TEST_DATABASE_URL selects a disposable PostgreSQL DB."""
 
 import hashlib
-import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from uuid import uuid4
@@ -10,8 +9,6 @@ import pytest
 
 psycopg = pytest.importorskip("psycopg")
 
-from psycopg import sql  # noqa: E402
-from psycopg.conninfo import make_conninfo  # noqa: E402
 
 from pr_review.saas_queue import (  # noqa: E402
     DeliveryConflict,
@@ -19,22 +16,6 @@ from pr_review.saas_queue import (  # noqa: E402
     QueueCapacity,
     ReviewRequest,
 )
-
-
-@pytest.fixture
-def db():
-    url = os.environ.get("SAAS_TEST_DATABASE_URL")
-    if not url:
-        pytest.skip("Set SAAS_TEST_DATABASE_URL to run real PostgreSQL integration tests")
-    schema = "test_saas_" + uuid4().hex
-    with psycopg.connect(url, autocommit=True) as conn:
-        conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
-    dsn = make_conninfo(url, options=f"-c search_path={schema}")
-    try:
-        yield dsn
-    finally:
-        with psycopg.connect(url, autocommit=True) as conn:
-            conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
 
 def request(tenant=1, repo=2):
@@ -142,3 +123,51 @@ def test_http_entrypoint_with_real_database(db):
         assert client.post("/webhooks/github", content=changed, headers=changed_headers).status_code == 503
         changed_headers["X-GitHub-Delivery"] = signed["X-GitHub-Delivery"]
         assert client.post("/webhooks/github", content=changed, headers=changed_headers).status_code == 409
+
+
+def test_allowlisted_claim_and_expired_last_attempt(db):
+    q = PostgresQueue(db, 5, 5)
+    q.initialize()
+    q.enqueue(request(tenant=1))
+    q.enqueue(request(tenant=2))
+    lease = q.claim(max_attempts=1, allowed_installations=(2,))
+    assert lease and lease.request.installation_id == 2
+    with psycopg.connect(db) as conn:
+        conn.execute("UPDATE saas_webhook_jobs SET lease_until=clock_timestamp() - interval '1s' "
+                     "WHERE installation_id=2")
+    assert not q.finish(lease, "done", report={"must": "not persist"})
+    assert q.claim(max_attempts=1, allowed_installations=(2,)) is None
+    with psycopg.connect(db) as conn:
+        assert conn.execute("SELECT status, result, error_code FROM saas_webhook_jobs "
+                            "WHERE installation_id=2").fetchone() == ("failed", None, "attempt_limit")
+    assert q.claim(allowed_installations=(1,)) is not None
+
+
+def test_upgrade_ingress_schema_preserves_jobs(db):
+    from pr_review.saas_queue import _SCHEMA
+
+    with psycopg.connect(db) as conn:
+        conn.execute("CREATE TABLE saas_schema_migrations (version integer PRIMARY KEY)")
+        conn.execute("INSERT INTO saas_schema_migrations VALUES (1)")
+        conn.execute(_SCHEMA)
+        item = request()
+        job_id = uuid4()
+        conn.execute(
+            """INSERT INTO saas_webhook_jobs
+            (id,delivery_id,body_digest,installation_id,repository_id,repository_name,
+             pr_number,pr_id,head_sha,base_sha,action)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (job_id,item.delivery_id,item.body_digest,item.installation_id,item.repository_id,
+             item.repository_name,item.pr_number,item.pr_id,item.head_sha,item.base_sha,item.action),
+        )
+        conn.execute("INSERT INTO saas_webhook_deliveries VALUES (%s,%s)", (item.delivery_id, job_id))
+    # The actual version-one table has a default timestamp on its second column.
+    with psycopg.connect(db) as conn:
+        conn.execute("ALTER TABLE saas_schema_migrations ADD COLUMN "
+                     "applied_at timestamptz NOT NULL DEFAULT clock_timestamp()")
+    q = PostgresQueue(db, 5, 5)
+    q.initialize()
+    q.initialize()
+    assert q.enqueue(item).job_id == job_id
+    lease = q.claim()
+    assert lease and lease.job_id == job_id and lease.attempt == 1
