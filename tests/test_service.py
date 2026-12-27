@@ -86,15 +86,26 @@ class FakeGitHub:
         self.attempted_publications = []
         self.publications = []
         self.fail_publications = 0
+        self.pending_checks = []
         self.secret_in_context = False
         self.auth_error = False
 
-    async def current_head(self, repository, number):
+    async def current_identity(self, repository, number):
         if self.auth_error:
             raise GitHubError("Authentication failed")
-        return self.head
+        return self.head, "a" * 40
 
-    async def fetch_context(self, repository, number, expected):
+    async def review_identity(self, repository, number):
+        head, base = await self.current_identity(repository, number)
+        context = make_context(head, number)
+        if self.secret_in_context:
+            context.body += "\nOperational note: " + SECRET
+        return head, base, context.discussion_fingerprint()
+
+    async def current_head(self, repository, number):
+        return (await self.current_identity(repository, number))[0]
+
+    async def fetch_context(self, repository, number, expected, **kwargs):
         self.fetches.append(expected)
         if expected != self.head:
             raise StaleHeadError("Authoritative head changed")
@@ -102,6 +113,11 @@ class FakeGitHub:
         if self.secret_in_context:
             context.body += "\nOperational note: " + SECRET
         return context
+
+    async def mark_pending(self, repository, number, head, base, fingerprint):
+        assert await self.review_identity(repository, number) == (head, base, fingerprint)
+        self.pending_checks.append((head, base, fingerprint))
+        return 100
 
     async def publish(self, run_id, context, decision):
         if context.head_sha != self.head:
@@ -529,3 +545,103 @@ async def test_failed_worker_is_visible_in_health(tmp_path):
         response = await client.get("/healthz")
         assert response.status_code == 503
         assert "worker unavailable" in response.json()["detail"]
+
+
+async def test_checkpoint_only_published_completed_pass_and_reopen_retry(tmp_path):
+    store = Store(tmp_path, Redactor([]))
+    await store.initialize()
+    initial, _, _ = await store.enqueue(event(), "d-1", "hash-1", 10)
+    await store.update(initial["id"], status="completed", base_sha="a"*40,
+                       result=ReviewDecision(decision=Decision.PASS, gates=[]).model_dump_json(),
+                       publication='{"check_id":1,"comment_id":2}')
+    second, _, _ = await store.enqueue(event(NEW_HEAD), "d-2", "hash-2", 10)
+    await store.update(second["id"], status="completed", base_sha="a"*40,
+                       result=ReviewDecision(decision=Decision.HUMAN, gates=[]).model_dump_json(),
+                       publication='{"check_id":3,"comment_id":4}')
+    prior = await store.previous_pass("org/repo", 7, "d"*40)
+    assert prior["head_sha"] == HEAD
+    retry, created, _ = await store.enqueue(
+        event(NEW_HEAD).model_copy(update={"action":"reopened"}), "d-3", "hash-3", 10, "a"*40
+    )
+    assert created and retry["id"] != second["id"]
+    assert retry["status"] == "queued" and retry["result"] is None
+    assert (await store.previous_pass("org/repo", 7, NEW_HEAD))["head_sha"] == HEAD
+
+
+async def test_context_change_creates_new_generation_and_fences_old_worker(tmp_path):
+    store = Store(tmp_path, Redactor([]))
+    await store.initialize()
+    old, _, _ = await store.enqueue(event(), "d-1", "hash-1", 10, "a"*40, "x", "p")
+    assert (await store.claim(3))["id"] == old["id"]
+    successor, created, cancelled = await store.enqueue(
+        event(), "d-2", "hash-2", 10, "a"*40, "y", "p"
+    )
+    assert created and successor["id"] != old["id"]
+    assert cancelled == [old["id"]]
+    await store.update(old["id"], status="completed", result='{"decision":"pass","gates":[]}')
+    assert (await store.get(old["id"]))["status"] == "cancelled"
+    assert (await store.claim(3))["id"] == successor["id"]
+    assert (await store.find("org/repo", 7, HEAD))["id"] == successor["id"]
+    duplicate, created, _ = await store.enqueue(event(), "d-2", "hash-2", 10, "a"*40, "y", "p")
+    assert not created and duplicate["id"] == successor["id"]
+    policy_change, created, cancelled = await store.enqueue(
+        event(), "d-3", "hash-3", 10, "a"*40, "y", "p2"
+    )
+    assert created and cancelled == [successor["id"]]
+    assert policy_change["id"] != successor["id"]
+
+
+async def test_verified_run_rejects_stale_context_and_accepts_new_generation(tmp_path):
+    async with service(tmp_path) as (app, client, gh, _, models):
+        first = await submit(client)
+        old = first.json()["run_id"]
+        await wait_status(app.state.store, old)
+
+        async def verify(run_id, delivery):
+            target = f"/v1/runs/{run_id}/verify"
+            return await client.get(target, headers=headers(
+                target=target, method="GET", delivery=delivery,
+            ))
+
+        assert (await verify(old, "verify-1")).json() == {"verified": True, "run_id": old}
+        gh.secret_in_context = True
+        assert (await verify(old, "verify-2")).status_code == 409
+        successor = await submit(client, delivery="delivery-2")
+        new = successor.json()["run_id"]
+        assert new != old
+        await wait_status(app.state.store, new)
+        assert (await verify(old, "verify-3")).status_code == 409
+        assert (await verify(new, "verify-4")).json() == {"verified": True, "run_id": new}
+        assert len(models) == 2
+
+
+async def test_fresh_same_head_admission_marks_pending_before_ack(tmp_path):
+    sandbox = FakeSandbox()
+    async with service(tmp_path, sandbox=sandbox) as (app, client, gh, _, _):
+        first = await submit(client)
+        old = first.json()["run_id"]
+        await wait_status(app.state.store, old)
+        assert len(gh.pending_checks) == 1
+        duplicate = await submit(client, delivery="same-context")
+        assert duplicate.json()["run_id"] == old
+        assert len(gh.pending_checks) == 1
+
+        # A discussion change at the same SHA must mark the App head check
+        # pending in the admission path, before any second review can complete.
+        sandbox.hold_heads.add(HEAD)
+        gh.secret_in_context = True
+        newer = await submit(client, delivery="new-context")
+        assert newer.status_code == 202
+        successor = newer.json()["run_id"]
+        assert successor != old
+        assert len(gh.pending_checks) == 2
+        assert gh.pending_checks[0][0] == gh.pending_checks[1][0] == HEAD
+        assert gh.pending_checks[0][2] != gh.pending_checks[1][2]
+        assert len(gh.publications) == 1
+        # Replaying the original authenticated delivery is audit-idempotent
+        # and cannot overwrite the freshly pending check.
+        assert (await submit(client)).json()["run_id"] == old
+        assert len(gh.pending_checks) == 2
+        sandbox.release.set()
+        await wait_status(app.state.store, successor)
+        assert len(gh.publications) == 2

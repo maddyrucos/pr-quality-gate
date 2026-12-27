@@ -1,6 +1,7 @@
 """Shared, validated boundaries. No repository code is imported or executed."""
 
 import hashlib
+import json
 from enum import StrEnum
 from typing import Literal
 
@@ -15,6 +16,7 @@ class Event(StrictModel):
     repository: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
     pr_number: int = Field(gt=0)
     head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    action: Literal["opened", "reopened", "synchronize", "ready_for_review", "edited", "manual"] | None = None
 
 
 class ChangeType(StrEnum):
@@ -44,6 +46,21 @@ class ChangedFile(StrictModel):
     added_lines: list[int] = Field(default_factory=list)
 
 
+class PRComment(StrictModel):
+    id: int
+    kind: Literal["discussion", "review", "inline"]
+    author: str | None = None
+    body: str = ""
+    created_at: str | None = None
+    updated_at: str | None = None
+    state: str | None = None
+    path: str | None = None
+    line: int | None = None
+    original_line: int | None = None
+    commit_id: str | None = None
+    in_reply_to_id: int | None = None
+
+
 class PRContext(StrictModel):
     repository: str
     pr_number: int
@@ -61,6 +78,40 @@ class PRContext(StrictModel):
     draft: bool = False
     author: str | None = None
     head_repository: str | None = None
+    comments: list[PRComment] = Field(default_factory=list)
+    review_base_sha: str | None = None
+    # The complete PR remains the authority for deterministic policy and tests.
+    # Only the delta is exposed to model review and its file/diff tools.
+    review_files: list[ChangedFile] | None = None
+
+    def discussion_fingerprint(self) -> str:
+        # Content, identity and ordering of comments matter; commit identity is
+        # separately pinned. Never include generated check text or model output.
+        return discussion_fingerprint(
+            self.title, self.body, self.linked_spec, self.draft, self.author,
+            self.head_repository, self.comments,
+        )
+
+    def model_review_context(self) -> "PRContext":
+        """Return the model-visible scope, preserving PR metadata and discussion."""
+        if self.review_files is None:
+            return self
+        patch = "".join(file.patch for file in self.review_files)
+        return self.model_copy(
+            update={"files": self.review_files, "base_diff": patch,
+                    "merge_base_diff": patch, "review_files": None}
+        )
+
+
+def discussion_fingerprint(
+    title: str, body: str, linked_spec: str, draft: bool, author: str | None,
+    head_repository: str | None, comments: list[PRComment],
+) -> str:
+    payload = [title, body, linked_spec, draft, author, head_repository,
+               [comment.model_dump(mode="json") for comment in comments]]
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 class Finding(StrictModel):
