@@ -723,7 +723,9 @@ async def test_queue_full_never_preserves_known_stale_pass(tmp_path):
         original = (await submit(client)).json()["run_id"]
         await wait_status(app.state.store, original)
         sandbox.hold_heads.add(HEAD)
+        sandbox.entered[HEAD].clear()
         other = (await submit(client,number=8,delivery="other")).json()["run_id"]
+        await asyncio.wait_for(sandbox.entered[HEAD].wait(),5)
         await wait_status(app.state.store,other,"running")
         gh.secret_in_context = True
         response = await submit(client,delivery="changed-full")
@@ -748,7 +750,9 @@ async def test_retention_purges_raw_evidence_but_keeps_decision_and_replay(tmp_p
         await wait_status(store,run_id)
         await store._call(lambda db: db.execute("UPDATE runs SET updated=? WHERE id=?",
                                                (time.time()-30*86400,run_id)))
+        (tmp_path/f"{run_id}.tmp").write_text("synthetic torn raw evidence")
         assert await store.prune_sensitive(7) == 1
+        assert not (tmp_path/f"{run_id}.tmp").exists()
         assert not await store.audit_events(run_id)
         assert not (tmp_path/f"{run_id}.jsonl").exists()
         row = await store.get(run_id)
@@ -776,3 +780,234 @@ async def test_live_verify_with_changed_policy_withdraws_pass(tmp_path):
         assert (await client.get(target,headers=headers(target=target,method="GET"))).status_code == 409
         assert gh.withdrawals
         assert (await app.state.store.get(run_id))["status"] == "cancelled"
+
+
+class PossiblyPublishedGitHub(FakeGitHub):
+    """No network: a successful remote write can precede a lost response."""
+    def __init__(self):
+        super().__init__()
+        self.remote_passes = {}
+        self.lose_response = False
+        self.fail_withdraw_number = None
+
+    async def publish(self, run_id, context, decision):
+        result = await super().publish(run_id,context,decision)
+        if decision.decision == Decision.PASS:
+            self.remote_passes[context.pr_number] = (
+                context.head_sha,context.base_sha,context.discussion_fingerprint()
+            )
+        if self.lose_response:
+            raise GitHubError("Synthetic lost publication response")
+        return result
+
+    async def withdraw_pass(self, repository, number, head, base, fingerprint):
+        await super().withdraw_pass(repository,number,head,base,fingerprint)
+        if number == self.fail_withdraw_number:
+            raise GitHubError("Synthetic unavailable GitHub write")
+        if self.remote_passes.get(number) == (head,base,fingerprint):
+            self.remote_passes.pop(number)
+
+
+async def test_lost_publication_response_remains_reconcilable_after_restart(tmp_path):
+    gh = PossiblyPublishedGitHub()
+    gh.lose_response = True
+    async with service(tmp_path, gh=gh,max_attempts=1) as (app,client,_,_,_):
+        run_id = (await submit(client)).json()["run_id"]
+        row = await wait_status(app.state.store,run_id,"failed")
+        assert gh.remote_passes[7][0] == HEAD
+        assert row["publication"] is None and row["pass_intent"] and row["reconcile_error"]
+        assert (await client.get("/healthz")).status_code == 503
+    gh.secret_in_context = True
+    gh.lose_response = False
+    async with service(tmp_path,gh=gh,max_attempts=1) as (app,client,_,_,_):
+        assert (await client.get("/healthz")).status_code == 503
+        await app.state.manager.reconcile_once()
+        row = await app.state.store.get(run_id)
+        assert not row["pass_intent"] and not row["reconcile_error"] and row["status"] == "cancelled"
+        assert not gh.remote_passes
+        assert (await client.get("/healthz")).status_code == 200
+
+
+@pytest.mark.parametrize("remote_write_occurred",[False,True])
+async def test_interrupted_publishing_intent_survives_startup_and_stale_cancel(
+    tmp_path,remote_write_occurred
+):
+    from pr_review.jobs import JobManager
+
+    gh = PossiblyPublishedGitHub()
+    store = Store(tmp_path,Redactor([]))
+    await store.initialize()
+    config = Settings(shared_secret=SECRET,allowed_repositories=["org/repo"],data_dir=tmp_path)
+    manager = JobManager(store,gh,FakeSandbox(),FakeLLM,config)
+    ctx = make_context()
+    row,_,_ = await store.enqueue(
+        event(),"before-crash","digest",10,ctx.base_sha,
+        ctx.discussion_fingerprint(),manager.policy_fingerprint,
+    )
+    decision = ReviewDecision(decision=Decision.PASS,gates=[])
+    await store.update(row["id"],status="running",result=decision.model_dump_json())
+    assert await store.begin_publication(row["id"],Decision.PASS)
+    if remote_write_occurred:
+        await gh.publish(row["id"],ctx,decision)
+    # No local acknowledgement: synthetic crash in the external-write window.
+    gh.secret_in_context = True
+    async with service(tmp_path,gh=gh) as (app,client,_,_,_):
+        stale = await wait_status(app.state.store,row["id"],"cancelled")
+        assert stale["pass_intent"] and stale["reconcile_error"]
+        assert (await client.get("/healthz")).status_code == 503
+        await app.state.manager.reconcile_once()
+        reconciled = await app.state.store.get(row["id"])
+        assert not reconciled["pass_intent"] and not reconciled["reconcile_error"]
+        assert not gh.remote_passes and gh.withdrawals
+        assert (await client.get("/healthz")).status_code == 200
+
+
+async def test_reconcile_failure_persists_across_bounded_rotation_and_restart(tmp_path):
+    gh = PossiblyPublishedGitHub()
+    gh.fail_withdraw_number = 1
+    async with service(tmp_path,gh=gh) as (app,client,_,_,_):
+        store = app.state.store
+        manager = app.state.manager
+        # Stop claiming while constructing acknowledged historical PASS rows.
+        await manager.stop()
+        ids = []
+        for number in range(1,42):
+            head,base,fingerprint = await gh.review_identity("org/repo",number)
+            if number == 1:
+                fingerprint = "0"*64  # stale same-head check
+            row,_,_ = await store.enqueue(
+                event(number=number),f"delivery_{number}","digest",100,
+                base,fingerprint,manager.policy_fingerprint,
+            )
+            await store.update(row["id"],result=ReviewDecision(decision=Decision.PASS,gates=[]).model_dump_json())
+            assert await store.begin_publication(row["id"],Decision.PASS)
+            await store.complete_publication(row["id"],{"check_id":number})
+            gh.remote_passes[number] = (head,base,fingerprint)
+            ids.append(row["id"])
+        await manager.reconcile_once()
+        assert gh.withdrawals and gh.withdrawals[-1][1] == 1
+        assert manager.reconcile_degraded
+        assert await store.has_reconciliation_errors()
+        await manager.reconcile_once()
+        assert manager.reconcile_degraded  # first failed row rotated outside this batch
+        assert (await store.get(ids[0]))["reconcile_error"]
+    async with service(tmp_path,gh=gh) as (app,client,_,_,_):
+        assert app.state.manager.reconcile_degraded
+        assert (await client.get("/healthz")).status_code == 503
+        gh.fail_withdraw_number = None
+        for _ in range(4):
+            await app.state.manager.reconcile_once()
+            if not await app.state.store.has_reconciliation_errors():
+                break
+        assert not app.state.manager.reconcile_degraded
+        assert 1 not in gh.remote_passes
+        assert (await client.get("/healthz")).status_code == 200
+
+
+async def test_retention_repair_is_bounded_and_runs_without_app_credentials(tmp_path):
+    store = Store(tmp_path,Redactor([]))
+    await store.initialize()
+    # Existing pruned v1 rows may still have the exact torn mirror temp.
+    expired = time.time()-30*86400
+    for i in range(101):
+        run_id = f"{i:032x}"
+        await store._call(lambda db, rid=run_id: db.execute(
+            """INSERT INTO runs(id,repository,pr_number,head_sha,status,created,updated,
+               evidence_pruned,mirror_pruned) VALUES(?,?,?,?,?,?,?,?,?)""",
+            (rid,"org/repo",1,HEAD,"cancelled",expired,expired,1,0),
+        ))
+        (tmp_path/f"{run_id}.tmp").write_text("synthetic expired raw evidence")
+    unrelated = tmp_path/"unrelated.tmp"
+    unrelated.write_text("unrelated")
+    config = Settings(shared_secret=SECRET,allowed_repositories=["org/repo"],data_dir=tmp_path)
+    # Test-only shortened tick; runtime validator otherwise requires >=10 seconds.
+    app = create_app(config.model_copy(update={"reconcile_seconds":0.01}))
+    async with app.router.lifespan_context(app):
+        assert app.state.manager is None
+        for _ in range(100):
+            remaining = await app.state.store._call(lambda db: db.execute(
+                "SELECT COUNT(*) FROM runs WHERE mirror_pruned=0"
+            ).fetchone()[0])
+            if not remaining:
+                break
+            await asyncio.sleep(.01)
+        assert not remaining
+        assert not list(tmp_path.glob("0*.tmp"))
+        assert unrelated.exists()
+        async with httpx.AsyncClient(base_url="http://agent.internal",
+                                     transport=httpx.ASGITransport(app=app)) as client:
+            assert (await client.get("/healthz")).json()["github_configured"] is False
+
+
+async def test_old_ambiguous_intent_cannot_withdraw_newer_verified_same_context(tmp_path):
+    gh = PossiblyPublishedGitHub()
+    async with service(tmp_path,gh=gh) as (app,_,_,_,_):
+        store = app.state.store
+        manager = app.state.manager
+        await manager.stop()
+        ctx = make_context()
+        result = ReviewDecision(decision=Decision.PASS,gates=[])
+        old,_,_ = await store.enqueue(
+            event(),"old","digest",10,ctx.base_sha,ctx.discussion_fingerprint(),"0"*64,
+        )
+        await store.update(old["id"],result=result.model_dump_json())
+        assert await store.begin_publication(old["id"],Decision.PASS)
+        await gh.publish(old["id"],ctx,result)
+        fresh,_,_ = await store.enqueue(
+            event(),"fresh","digest",10,ctx.base_sha,ctx.discussion_fingerprint(),
+            manager.policy_fingerprint,
+        )
+        await store.update(fresh["id"],result=result.model_dump_json())
+        assert await store.begin_publication(fresh["id"],Decision.PASS)
+        publication = await gh.publish(fresh["id"],ctx,result)
+        await store.complete_publication(fresh["id"],publication)
+        assert fresh["id"] != old["id"]
+        assert await store.has_reconciliation_errors()
+        await manager.reconcile_once()
+        assert not gh.withdrawals and gh.remote_passes[7][0] == HEAD
+        assert not (await store.get(old["id"]))["pass_intent"]
+        assert manager.is_pass(await store.get(fresh["id"]))
+        assert not await store.has_reconciliation_errors()
+
+
+async def test_schema_upgrade_recovers_pre_intent_failed_pass(tmp_path):
+    store = Store(tmp_path,Redactor([]))
+    await store.initialize()
+    row,_,_ = await store.enqueue(event(),"legacy","digest",10,"a"*40,"b"*64,"c"*64)
+    await store.update(row["id"],status="failed",result=ReviewDecision(decision=Decision.PASS,gates=[]).model_dump_json())
+    # Emulate exact pre-hardening schema: a stored result might already be remote
+    # even with no local publication acknowledgement or intent column.
+    def downgrade(db):
+        db.execute("DROP INDEX runs_reconcile")
+        db.execute("DROP INDEX runs_reconcile_errors")
+        for column in ("pass_intent","reconcile_error","mirror_pruned"):
+            db.execute(f"ALTER TABLE runs DROP COLUMN {column}")
+    await store._call(downgrade)
+    await store.initialize()
+    recovered = await store.get(row["id"])
+    assert recovered["pass_intent"] and recovered["reconcile_error"]
+    assert recovered["status"] == "failed"
+    assert (await store.reconcile_candidates())[0]["id"] == row["id"]
+
+
+async def test_lost_response_restart_same_context_republishes_saved_decision(tmp_path):
+    gh = PossiblyPublishedGitHub()
+    gh.lose_response = True
+    async with service(tmp_path,gh=gh,max_attempts=3) as (app,client,_,_,_):
+        run_id = (await submit(client)).json()["run_id"]
+        for _ in range(100):
+            row = await app.state.store.get(run_id)
+            if row["status"] == "queued" and row["pass_intent"]:
+                break
+            await asyncio.sleep(.01)
+        assert row["status"] == "queued" and row["reconcile_error"]
+        assert gh.remote_passes[7][0] == HEAD
+        assert (await client.get("/healthz")).status_code == 503
+    gh.lose_response = False
+    async with service(tmp_path,gh=gh,max_attempts=3) as (app,client,_,_,models):
+        row = await wait_status(app.state.store,run_id)
+        assert row["pass_intent"] and not row["reconcile_error"]
+        assert gh.remote_passes[7][0] == HEAD
+        assert not models  # retry persisted decision, never rerun the model
+        assert len(gh.attempted_publications) == 2
+        assert (await client.get("/healthz")).status_code == 200

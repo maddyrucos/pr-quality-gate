@@ -2,7 +2,6 @@
 
 import asyncio
 import hashlib
-import json
 import logging
 import time
 from collections import defaultdict
@@ -91,55 +90,78 @@ class JobManager:
             await self.store.audit(run_id, "sandbox_cancel_error", {"error": type(error).__name__})
 
     @staticmethod
+    def possible_pass(run: dict[str, Any] | None) -> bool:
+        return bool(run and run.get("pass_intent"))
+
+    @staticmethod
     def is_pass(run: dict[str, Any] | None) -> bool:
-        return bool(run and run["status"] == "completed" and run["publication"] and run["result"]
+        return bool(run and run["pass_intent"] and not run["reconcile_error"]
+                    and run["status"] == "completed" and run["publication"] and run["result"]
                     and ReviewDecision.model_validate_json(run["result"]).decision == Decision.PASS)
 
     async def withdraw_run(self, run: dict[str, Any]) -> None:
-        # Caller holds the PR lock, preventing local publication/withdrawal races.
+        # Caller holds the PR lock. Persist uncertainty BEFORE a remote mutation;
+        # retries/health must survive process failure or an ambiguous response.
+        await self.store.flag_reconcile_error(run["id"])
+        self.reconcile_degraded = True
         await self.github.withdraw_pass(run["repository"],run["pr_number"],run["head_sha"],
                                         run["base_sha"],run["fingerprint"])
+        await self.store.resolve_pass_intent(run["id"])
         await self.store.audit(run["id"], "withdrawn", {"reason": "PR context or policy no longer verified"})
-        await self.store.update(run["id"], status="cancelled")
+        self.reconcile_degraded = await self.store.has_reconciliation_errors()
 
     async def reconcile_once(self) -> None:
-        await self.store.prune_sensitive(self.settings.audit_retention_days)
-        self.reconcile_degraded = False
-        for row in await self.store.reconcile_candidates():
-            if row["repository"] not in self.settings.allowed_repositories:
-                self.reconcile_degraded = True
-                await self.store.reconcile_checked(row["id"])
+        for selected in await self.store.reconcile_candidates():
+            if selected["repository"] not in self.settings.allowed_repositories:
+                await self.store.flag_reconcile_error(selected["id"])
+                await self.store.reconcile_checked(selected["id"])
                 continue
-            async with self.lock(row["repository"],row["pr_number"]):
-                # The candidate was selected before acquiring the PR lock.
-                live = await self.store.get(row["id"])
-                if not live or not self.is_pass(live):
+            async with self.lock(selected["repository"],selected["pr_number"]):
+                # Re-read after acquiring the PR lock; local states can change
+                # but an unretired publish intent must remain eligible.
+                row = await self.store.get(selected["id"])
+                if row is None or not self.possible_pass(row):
                     continue
                 latest = await self.store.find(row["repository"],row["pr_number"],row["head_sha"])
-                if latest and latest["id"] != row["id"] and self.is_pass(latest):
-                    # A fresher success owns the reconciled check.
-                    await self.store.reconcile_checked(row["id"])
-                    continue
                 try:
                     identity = await self.github.review_identity(row["repository"],row["pr_number"])
                 except GitHubError:
                     identity = None
                 try:
-                    if identity is not None and identity[0] != row["head_sha"]:
-                        # Old head checks cannot authorize the new SHA. Keep this
-                        # checkpoint, but sweep it again if the branch returns.
+                    # Same-head/context checks are reconciled in-place by the
+                    # GitHub App. Do not withdraw a newer acknowledged success
+                    # for the same external ID. Distinct older contexts can be
+                    # withdrawn precisely using their own external identity.
+                    newer_verified = (
+                        latest is not None and latest["id"] != row["id"] and self.is_pass(latest)
+                        and latest["policy_fingerprint"] == self.policy_fingerprint
+                        and identity == (latest["head_sha"],latest["base_sha"],latest["fingerprint"])
+                    )
+                    if newer_verified and latest is not None and (
+                        row["base_sha"],row["fingerprint"]
+                    ) == (latest["base_sha"],latest["fingerprint"]):
+                        await self.store.resolve_pass_intent(row["id"])
+                        await self.store.audit(row["id"], "reconciled_successor", {"run_id":latest["id"]})
+                    elif (
+                        self.is_pass(row) and identity is not None and identity[0] != row["head_sha"]
+                    ):
+                        # A clean acknowledged PASS is a historical checkpoint.
+                        # Never skip an ambiguous or previously failed withdrawal.
                         pass
                     elif (
-                        identity != (row["head_sha"],row["base_sha"],row["fingerprint"])
+                        not self.is_pass(row)
+                        or identity != (row["head_sha"],row["base_sha"],row["fingerprint"])
                         or row["policy_fingerprint"] != self.policy_fingerprint
                         or latest is None or latest["id"] != row["id"]
                     ):
                         await self.withdraw_run(row)
                 except GitHubError:
-                    self.reconcile_degraded = True
+                    # Error already persisted before the attempted withdrawal;
+                    # rotate fairly without clearing the outstanding condition.
                     logging.getLogger(__name__).warning("Could not withdraw a stale review check")
                 finally:
                     await self.store.reconcile_checked(row["id"])
+        self.reconcile_degraded = await self.store.has_reconciliation_errors()
 
     async def _reconcile_loop(self) -> None:
         while not self.stopping:
@@ -241,16 +263,18 @@ class JobManager:
                     current = await self.store.get(run_id)
                     if current is None or current["status"] == "cancelled":
                         return
-                    await self.store.update(run_id, status="publishing")
+                    if not await self.store.begin_publication(run_id, decision.decision):
+                        return
+                    if decision.decision == Decision.PASS:
+                        self.reconcile_degraded = True
                     # Publishing stored results, not fresh model output, makes retries reproducible.
                     redacted = self.store.redactor.value(decision.model_dump())
                     publication = await self.github.publish(
                         run_id, context, ReviewDecision.model_validate(redacted)
                     )
                     await self.store.audit(run_id, "published", publication)
-                    await self.store.update(
-                        run_id, status="completed", publication=json.dumps(publication), error=None
-                    )
+                    await self.store.complete_publication(run_id, publication)
+                    self.reconcile_degraded = await self.store.has_reconciliation_errors()
         except StaleHeadError:
             await self.store.audit(run_id, "cancelled", {"reason": "Authoritative head changed"})
             await self.store.update(run_id, status="cancelled")

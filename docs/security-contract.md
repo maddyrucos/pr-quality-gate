@@ -16,10 +16,20 @@
   successful result binds head/base/discussion and installed policy fingerprints.
   Recheck before publication and fresh verification. Known stale same-head
   success is withdrawn before trying to enqueue, even on queue rejection.
+  Before the first external publication call, persist a PASS intent and
+  unresolved marker, irrespective of later queued/failed/cancelled state.
+  Acknowledge and clear that marker atomically with the completed publication.
+  Ambiguous responses/process interruption cannot drop this candidate; upgrade
+  conservatively marks existing saved PASS rows that may have been exposed.
   Only the exact prior App-owned check and context can be withdrawn; never
-  change another App's result or a newer context. On context retrieval failure,
+  change another App's result or a newer context. A verified newer acknowledged
+  same-external-ID success retires the older intent without withdrawing it. On context retrieval failure,
   attempt withdrawal without requiring the unavailable new context. Periodic
   bounded reconciliation checks past passes and withdraws those no longer valid.
+  Unresolved publication/withdrawal errors persist across restart and fair
+  bounded sweep rotation; health returns 503 until all are resolved.
+  The event API remains available for authorized recovery; an unresolved run
+  cannot pass fresh verification.
   This is eventual detection, not an atomic GitHub merge transaction; an API
   outage or service downtime can leave the prior check visible.
 - Only a latest terminal published clean PASS can narrow local model review,
@@ -63,3 +73,13 @@
 Neither mocked GitHub responses nor a passing test suite prove the installed
 App permissions, live check transitions, required-check behavior or network
 isolation. Test those explicitly in a disposable private repository before use.
+
+8. Crash before or after a possible external PASS write, or loss of the HTTP
+   response: startup requeues the job but preserves publication intent. A
+   subsequent stale cancellation/failed status cannot hide the candidate;
+   reconciliation withdraws the exact prior check and clears uncertainty.
+9. More candidate rows than one sweep batch: a failed withdrawal remains
+   outstanding even as later batches rotate through clean rows or after
+   restart; health is 503 until the withdrawal is confirmed/resolved.
+10. No GitHub credentials: expiry still runs periodically and removes exact
+    expired .jsonl/.tmp files while preserving unrelated filesystem entries.

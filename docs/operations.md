@@ -48,11 +48,11 @@ For backup, stop the service gracefully and copy the entire private data directo
 
 Restore into a private directory while the service is stopped, preserve ownership/modes, and start a single process. Check queue state and retrieve a known run's audit before resuming senders. Restoring an older backup can reintroduce queued work; publication reconciliation limits duplicates but an old backup is not a substitute for investigation.
 
-Raw terminal evidence is pruned in bounded batches (default 7 days); minimal decisions and replay identities are retained. The sweep does not physically erase disk blocks, old WAL, backups or GitHub reports. Enforce an OS storage budget separately. Do not delete rows manually; submit a fresh signed delivery for the authoritative head after context/policy changes.
+Raw terminal evidence and exact per-run .jsonl/.tmp mirrors are pruned in bounded batches by a task independent of GitHub configuration (default 7 days); minimal decisions and replay identities are retained. The sweep does not physically erase disk blocks, old WAL, backups or GitHub reports. Enforce an OS storage budget separately. Do not delete rows manually; submit a fresh signed delivery for the authoritative head after context/policy changes.
 
 ## Monitoring
 
-Monitor process liveness, authenticated API failures, disk space, queue age, failed jobs, repeated publication errors, and unexpected human-review/block rates. Alert on authentication failures, queue saturation, sustained LM Studio failure, local toolchain errors, timeouts, unexpected host processes, or failed workspace cleanup. `GET /healthz` checks liveness/configuration and returns HTTP 503 if a configured worker has stopped unexpectedly. Event intake also stops in that state. Monitor `reconcile_degraded` for stale-check withdrawal failures and stop merges when degraded. Health does not prove downstream readiness.
+Monitor process liveness, authenticated API failures, disk space, queue age, failed jobs, repeated publication errors, and unexpected human-review/block rates. Alert on authentication failures, queue saturation, sustained LM Studio failure, local toolchain errors, timeouts, unexpected host processes, or failed workspace cleanup. `GET /healthz` checks liveness/configuration and returns HTTP 503 if a configured worker has stopped unexpectedly. Event intake also stops in that state. Monitor HTTP 503 with unresolved prior PASS publication/withdrawal error and stop merges until the durable uncertainty is resolved. This flag survives fair reconciliation rotation and restarts. Authorized events remain available for recovery. Health does not prove downstream readiness.
 
 Inspect the database read-only on the agent host:
 

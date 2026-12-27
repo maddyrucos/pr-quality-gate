@@ -13,7 +13,7 @@ reviews as the sole permission to merge.
 | Stale merge authority | Private test App: test comment edit/delete, linked issue update, base advance, closed/reopened PR, queue-full, restart, policy change and GitHub failure; require independent approval, protected workflow and current base. Verify fresh generation before merge | Check is commit-scoped and GitHub writes asynchronous; polling is bounded/eventual, no atomic merge-with-fingerprint; no merge queue support |
 | Credentials | Install App on only required repos, use read scopes where possible, distinct repo HMAC keys, operator-only global key, owner-only PEM/env, private network/VPN TLS and direct-peer CIDR | Existing local App credential shares OS identity with trusted test runner; split credentialed coordinator from isolated execution if expanding trust |
 | Audit/privacy | Private mode 0700 / files 0600, export off; test retention, backups and recovery, protect logs/volume, consent to any external model transfer | Redaction best effort, logical DB expiry is not disk sanitization, GitHub comments and backups require separate policy |
-| Availability and resource pressure | One Uvicorn process per SQLite directory, supervisor restart, disk and PID/CPU/memory quotas at OS level, outbound allowlist, monitor queue age, failure and `reconcile_degraded`, set alert and merge-stop procedure | Per-process limits and local locks do not support high availability or multi-node deployment; no durable native webhook listener for enforcing local gate |
+| Availability and resource pressure | One Uvicorn process per SQLite directory, supervisor restart, disk and PID/CPU/memory quotas at OS level, outbound allowlist, monitor queue age, failure and health HTTP 503 unresolved prior PASS (durable across restart), set alert and merge-stop procedure | Per-process limits and local locks do not support high availability or multi-node deployment; no durable native webhook listener for enforcing local gate |
 | Hosted advisory pilot | Separate service/credentials/database, signed ingress with bounded quota, private DB, explicitly approved model endpoint/retention, tested backup/restore. Do not require neutral advisory check | No public onboarding, billing, abuse/spend limits, customer retention/erasure lifecycle, tenant isolation benchmark, complete webhook reconciliation or validated App rollout |
 
 ## Runbook
@@ -31,7 +31,7 @@ reviews as the sole permission to merge.
    and test harness. Test independent branch protection and reject stale/unknown
    results; never force a green conclusion for operational convenience.
 4. Alert on service down, stale queue, disk pressure, repeated GitHub write
-   failure, `reconcile_degraded`, unexpected outbound traffic and process leaks.
+   failure, HTTP 503 unresolved prior PASS, unexpected outbound traffic and process leaks.
    If a stale check cannot be withdrawn (GitHub outage), stop merging; if trust
    boundaries are compromised, isolate/revoke credentials and do not restart
    until investigated. Withdraw/deconfigure App-owned checks before removing a

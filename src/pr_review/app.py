@@ -19,7 +19,7 @@ from .github import GitHubClient, GitHubError
 from .jobs import JobManager
 from .llm import LLMClient
 from .local_execution import TrustedLocalExecution
-from .models import Decision, Event, ReviewDecision
+from .models import Event, ReviewDecision
 from .redaction import Redactor
 from .sandbox import Sandbox, UnavailableSandbox
 from .store import QueueFull, ReplayError, Store
@@ -56,12 +56,20 @@ def create_app(
     redactor = Redactor([config.shared_secret, config.github_private_key, *config.repository_secrets.values()])
     store = Store(config.data_dir, redactor)
 
+    async def retain_evidence() -> None:
+        while True:
+            await asyncio.sleep(config.reconcile_seconds)
+            await store.prune_sensitive(config.audit_retention_days)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         ownership = await asyncio.to_thread(_own_directory, config.data_dir)
+        retention_task: asyncio.Task[None] | None = None
         try:
             await store.initialize()
             await store.prune_sensitive(config.audit_retention_days)
+            retention_task = asyncio.create_task(retain_evidence())
+            app.state.retention_task = retention_task
             async with (
                 httpx.AsyncClient(
                     base_url=config.github_api_url.rstrip("/") + "/",
@@ -104,6 +112,7 @@ def create_app(
                 )
                 app.state.manager, app.state.github = manager, gh
                 if manager:
+                    manager.reconcile_degraded = await store.has_reconciliation_errors()
                     manager.start()
                 try:
                     yield
@@ -111,6 +120,9 @@ def create_app(
                     if manager:
                         await manager.stop()
         finally:
+            if retention_task is not None:
+                retention_task.cancel()
+                await asyncio.gather(retention_task, return_exceptions=True)
             ownership.close()
 
     app = FastAPI(
@@ -126,6 +138,10 @@ def create_app(
 
     @app.get("/healthz")
     async def health() -> dict[str, Any]:
+        if app.state.retention_task.done():
+            raise HTTPException(503, "Evidence retention worker unavailable")
+        if await store.has_reconciliation_errors():
+            raise HTTPException(503, "Unresolved prior PASS publication or withdrawal")
         if app.state.manager and not app.state.manager.healthy():
             raise HTTPException(
                 503, "Review worker unavailable; inspect service logs and audit storage"
@@ -135,7 +151,7 @@ def create_app(
             "phase": 1,
             "github_configured": bool(app.state.github),
             "sandbox": config.execution_backend if sandbox is None else "injected",
-            "reconcile_degraded": bool(app.state.manager and app.state.manager.reconcile_degraded),
+            "reconcile_degraded": False,
         }
 
     def authorize_repository(request: Request, repository: str, *, missing: bool = False) -> None:
@@ -173,14 +189,15 @@ def create_app(
                 try:
                     head, base, fingerprint = await app.state.github.review_identity(payload.repository, payload.pr_number)
                 except GitHubError:
-                    if previous is not None and manager.is_pass(previous):
+                    if previous is not None and manager.possible_pass(previous):
                         await manager.withdraw_run(previous)
                     raise
                 if payload.head_sha != head:
                     raise HTTPException(409, "Event head is stale")
                 # Invalidate earlier success even if admission is subsequently
                 # rejected (e.g. queue full, old delivery replay).
-                if previous is not None and manager.is_pass(previous) and (
+                if previous is not None and manager.possible_pass(previous) and (
+                    not manager.is_pass(previous) or
                     (previous["base_sha"],previous["fingerprint"],previous["policy_fingerprint"])
                     != (base,fingerprint,manager.policy_fingerprint)
                 ):
@@ -239,8 +256,7 @@ def create_app(
             current = await store.find(row["repository"], row["pr_number"], row["head_sha"])
             if (
                 current is None or current["id"] != run_id or current["status"] != "completed"
-                or not current["publication"] or not current["result"]
-                or ReviewDecision.model_validate_json(current["result"]).decision != Decision.PASS
+                or not manager.is_pass(current)
             ):
                 raise HTTPException(409, "Run is not the current published PASS")
             try:

@@ -104,6 +104,21 @@ class Store:
                 db.execute("ALTER TABLE runs ADD COLUMN reconciled REAL NOT NULL DEFAULT 0")
             if "evidence_pruned" not in columns:
                 db.execute("ALTER TABLE runs ADD COLUMN evidence_pruned INTEGER NOT NULL DEFAULT 0")
+            if "pass_intent" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN pass_intent INTEGER NOT NULL DEFAULT 0")
+                # The previous schema had no intent marker. Conservatively migrate
+                # every saved PASS, including a failed/cancelled unacknowledged one.
+                db.execute("UPDATE runs SET pass_intent=1 WHERE json_extract(result,'$.decision')='pass'")
+            if "reconcile_error" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN reconcile_error INTEGER NOT NULL DEFAULT 0")
+            if "mirror_pruned" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN mirror_pruned INTEGER NOT NULL DEFAULT 0")
+            db.execute(
+                "UPDATE runs SET reconcile_error=1 WHERE pass_intent=1 "
+                "AND (status!='completed' OR publication IS NULL)"
+            )
+            db.execute("CREATE INDEX IF NOT EXISTS runs_reconcile ON runs(pass_intent,reconciled,created)")
+            db.execute("CREATE INDEX IF NOT EXISTS runs_reconcile_errors ON runs(reconcile_error) WHERE reconcile_error=1")
             db.execute("CREATE INDEX IF NOT EXISTS runs_head ON runs(repository,pr_number,head_sha,created)")
             db.execute("UPDATE runs SET status='queued' WHERE status IN ('running','publishing')")
 
@@ -132,6 +147,7 @@ class Store:
                 active = existing["status"] in {"queued", "running", "publishing"}
                 passed = (
                     existing["status"] == "completed" and existing["result"]
+                    and existing["pass_intent"] and not existing["reconcile_error"]
                     and ReviewDecision.model_validate_json(existing["result"]).decision == Decision.PASS
                 )
                 changed = (
@@ -160,7 +176,7 @@ class Store:
                 raise QueueFull("Queue is at capacity")
             now = time.time()
             db.execute(
-                "UPDATE runs SET status='cancelled', updated=? WHERE repository=? AND pr_number=? AND status IN ('queued','running','publishing')",
+                "UPDATE runs SET status='cancelled', updated=?, reconcile_error=CASE WHEN pass_intent=1 THEN 1 ELSE reconcile_error END WHERE repository=? AND pr_number=? AND status IN ('queued','running','publishing')",
                 (now, event.repository, event.pr_number),
             )
             run_id = uuid.uuid4().hex if existing else run_key(event.repository, event.pr_number, event.head_sha)
@@ -220,26 +236,68 @@ class Store:
 
         return await self._call(find)
 
+    async def begin_publication(self, run_id: str, decision: Decision) -> bool:
+        """Commit intent before the first external write; an unacknowledged PASS is unsafe."""
+        def begin(db: sqlite3.Connection) -> bool:
+            return db.execute(
+                """UPDATE runs SET status='publishing',updated=?,
+                   pass_intent=CASE WHEN ? THEN 1 ELSE pass_intent END,
+                   reconcile_error=CASE WHEN ? THEN 1 ELSE reconcile_error END
+                   WHERE id=? AND status!='cancelled'""",
+                (time.time(), decision == Decision.PASS, decision == Decision.PASS, run_id),
+            ).rowcount == 1
+        return await self._call(begin)
+
+    async def complete_publication(self, run_id: str, publication: dict[str, Any]) -> None:
+        """Atomically acknowledge the successful external publication."""
+        encoded = json.dumps(self.redactor.value(publication))
+        await self._call(lambda db: db.execute(
+            """UPDATE runs SET status='completed',publication=?,error=NULL,
+               reconcile_error=0,updated=? WHERE id=? AND status='publishing'""",
+            (encoded,time.time(),run_id),
+        ))
+
     async def reconcile_candidates(self, limit: int = 20) -> list[dict[str, Any]]:
-        """Bounded fair sweep, only the newest completed decision per PR/head."""
+        """Rotate every possibly published PASS, irrespective of local run status."""
         def candidates(db: sqlite3.Connection) -> list[dict[str, Any]]:
             rows = db.execute(
-                """SELECT r.* FROM runs r
-                   WHERE r.status='completed' AND r.publication IS NOT NULL AND r.result IS NOT NULL
-                     AND json_extract(r.result,'$.decision')='pass'
-                     AND NOT EXISTS (SELECT 1 FROM runs n WHERE n.repository=r.repository
-                         AND n.pr_number=r.pr_number AND n.head_sha=r.head_sha
-                         AND n.status='completed' AND n.created>r.created)
-                   ORDER BY r.reconciled,r.created LIMIT ?""", (limit,),
+                """SELECT * FROM runs WHERE pass_intent=1
+                   ORDER BY reconciled,created LIMIT ?""", (limit,),
             )
             return [dict(row) for row in rows]
         return await self._call(candidates)
 
     async def reconcile_checked(self, run_id: str) -> None:
+        # Rotation must never clear a previously unresolved failure.
         await self._call(lambda db: db.execute("UPDATE runs SET reconciled=? WHERE id=?", (time.time(),run_id)))
 
+    async def flag_reconcile_error(self, run_id: str) -> None:
+        await self._call(lambda db: db.execute(
+            "UPDATE runs SET reconcile_error=1 WHERE id=? AND pass_intent=1", (run_id,),
+        ))
+
+    async def has_reconciliation_errors(self) -> bool:
+        return await self._call(lambda db: db.execute(
+            "SELECT 1 FROM runs WHERE reconcile_error=1 LIMIT 1"
+        ).fetchone() is not None)
+
+    async def resolve_pass_intent(self, run_id: str) -> None:
+        """Retire only after an exact withdrawal or verified newer ownership."""
+        await self._call(lambda db: db.execute(
+            """UPDATE runs SET pass_intent=0,reconcile_error=0,status='cancelled',updated=?
+               WHERE id=? AND pass_intent=1""", (time.time(),run_id),
+        ))
+
     async def prune_sensitive(self, days: int) -> int:
-        """Delete expired terminal evidence, retain minimal decision/replay metadata."""
+        """Bounded expiry and repair of exact per-run mirror/temp artifacts."""
+        def remove_mirrors(run_id: str) -> None:
+            # Run IDs originate internally; never let a corrupt database select
+            # arbitrary filesystem paths.
+            if len(run_id) != 32 or any(char not in "0123456789abcdef" for char in run_id):
+                raise RuntimeError("Invalid run ID in evidence store")
+            for suffix in (".jsonl", ".tmp"):
+                (self.directory / f"{run_id}{suffix}").unlink(missing_ok=True)
+
         def prune(db: sqlite3.Connection) -> int:
             rows = db.execute(
                 """SELECT id,result FROM runs WHERE updated<? AND evidence_pruned=0
@@ -252,13 +310,23 @@ class Store:
                     ReviewDecision(decision=ReviewDecision.model_validate_json(result).decision,gates=[])
                     .model_dump_json() if result else None
                 )
+                remove_mirrors(row["id"])
                 db.execute("DELETE FROM audit WHERE run_id=?", (row["id"],))
                 db.execute(
-                    "UPDATE runs SET result=?, error=NULL, evidence_pruned=1 WHERE id=?",
+                    "UPDATE runs SET result=?, error=NULL, evidence_pruned=1,mirror_pruned=1 WHERE id=?",
                     (minimal,row["id"]),
                 )
-                (self.directory / f"{row['id']}.jsonl").unlink(missing_ok=True)
-            return len(rows)
+            # Upgrade repair: the old retention task could leave a torn .tmp
+            # even after evidence_pruned was set. Do not glob or scan unbounded.
+            repairs = db.execute(
+                "SELECT id FROM runs WHERE evidence_pruned=1 AND mirror_pruned=0 LIMIT ?",
+                (100-len(rows),),
+            ).fetchall()
+            for row in repairs:
+                remove_mirrors(row["id"])
+                db.execute("DELETE FROM audit WHERE run_id=?", (row["id"],))
+                db.execute("UPDATE runs SET mirror_pruned=1 WHERE id=?", (row["id"],))
+            return len(rows)+len(repairs)
         return await self._call(prune)
 
 
@@ -336,6 +404,9 @@ class Store:
 
     async def audit(self, run_id: str, kind: str, data: Any) -> None:
         def write(db: sqlite3.Connection) -> None:
+            row = db.execute("SELECT evidence_pruned FROM runs WHERE id=?", (run_id,)).fetchone()
+            if row is not None and row["evidence_pruned"]:
+                return
             self._insert_audit(db, run_id, kind, data)
             db.commit()
             self._mirror(db, run_id)
