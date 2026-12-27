@@ -142,8 +142,7 @@ superseded or unauthorized job stores only a non-review status. API/inference
 failures retry without raw source, exception arguments or credentials in logs.
 The shared PR context includes discussion comments, submitted reviews, inline comments and
 explicitly linked same-repository specifications. The worker stores a SHA-256 discussion
-fingerprint and rechecks it before and after each model review. A prior completed advisory
-checkpoint is looked up only within the same installation, repository, PR and base SHA;
+fingerprint and rechecks it before and after each model review. The latest terminal advisory checkpoint is accepted only within the same installation, repository, PR and base SHA and only with no security/bug findings or test-weakening findings (otherwise full review);
 the shared GitHub adapter verifies its ancestry and unchanged discussion before exposing
 only the delta to the model. Otherwise the review falls back to the full PR. Static test
 weakening still inspects the full PR. Advice explains whether the model saw the entire PR

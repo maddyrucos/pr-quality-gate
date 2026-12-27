@@ -274,11 +274,21 @@ async def test_discussion_changes_during_review_discard_result(db, key):
     assert stored(db)["result"]["status"] == "superseded"
 
 
-async def test_incremental_hosted_review_uses_scoped_checkpoint(db, key):
+@pytest.mark.parametrize("prior_has_finding", [False, True])
+async def test_incremental_hosted_review_uses_scoped_checkpoint(db, key, prior_has_finding):
     queue = PostgresQueue(db,10,10)
     queue.initialize()
     queue.enqueue(job())
     assert await run_worker(queue,HostedGitHub(),FakeModel(),key)
+    if prior_has_finding:
+        # Simulate a valid prior report with an unresolved finding on the
+        # unchanged original source; an incremental view would hide it.
+        with psycopg.connect(db) as conn:
+            conn.execute(
+                """UPDATE saas_webhook_jobs SET result=jsonb_set(result,'{reviews,security,findings}',
+                   '[{"file":"module.py","line":1,"severity":"low","confidence":0.95,
+                     "evidence":"Synthetic unresolved defect","recommendation":"Fix original source"}]'::jsonb)"""
+            )
 
     class IncrementalGitHub(HostedGitHub):
         def __init__(self):
@@ -303,8 +313,8 @@ async def test_incremental_hosted_review_uses_scoped_checkpoint(db, key):
     assert len(model.calls) == 2
     for call in model.calls:
         ctx = json.loads(call["messages"][1]["content"])["untrusted_pr"]
-        assert [item["path"] for item in ctx["files"]] == ["delta.py"]
+        assert set(item["path"] for item in ctx["files"]) == ({"module.py","delta.py"} if prior_has_finding else {"delta.py"})
     with psycopg.connect(db,row_factory=dict_row) as conn:
         result = conn.execute("SELECT result FROM saas_webhook_jobs WHERE head_sha=%s",(OTHER,)).fetchone()["result"]
-        assert result["review_scope"] == "incremental"
-        assert result["review_base_sha"] == HEAD
+        assert result["review_scope"] == ("full" if prior_has_finding else "incremental")
+        assert result["review_base_sha"] == (None if prior_has_finding else HEAD)

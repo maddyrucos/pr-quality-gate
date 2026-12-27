@@ -81,7 +81,7 @@ class TrustedLocalExecution:
             raise SandboxError(
                 "Local execution denied: require an allowlisted author and same-repository PR"
             )
-        return run_key(context.repository, context.pr_number, context.head_sha)
+        return context.execution_id or run_key(context.repository, context.pr_number, context.head_sha)
 
     async def _snapshot(self, context: PRContext) -> tuple[str, RepositorySnapshot]:
         identity = self._identity(context)

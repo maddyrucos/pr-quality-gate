@@ -83,6 +83,8 @@ class PRContext(StrictModel):
     # The complete PR remains the authority for deterministic policy and tests.
     # Only the delta is exposed to model review and its file/diff tools.
     review_files: list[ChangedFile] | None = None
+    # Internal worker identity, never supplied by a PR or sent to the model.
+    execution_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$", exclude=True)
 
     def discussion_fingerprint(self) -> str:
         # Content, identity and ordering of comments matter; commit identity is

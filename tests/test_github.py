@@ -882,3 +882,25 @@ async def test_first_pending_check_is_on_exact_head(private_key: str) -> None:
         assert fake.checks[0]["status"] == "in_progress"
         assert await github.mark_pending(REPO, 1, head, base, fingerprint) == 11
         assert len(fake.checks) == 1
+
+
+async def test_exact_owned_pass_withdrawal_does_not_touch_newer_or_foreign_check(private_key):
+    fake = FakeGitHub()
+    async with httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(fake)
+    ) as client:
+        github = GitHubClient("123", private_key, client)
+        original = await github.fetch_context(REPO, 1, HEAD)
+        await github.publish("first", original, decision())
+        fingerprint = original.discussion_fingerprint()
+        fake.checks.append({**fake.checks[0], "id": 55, "app": {"id": 999}})
+        await github.withdraw_pass(REPO, 1, HEAD, BASE, "a"*64)
+        assert fake.checks[0]["conclusion"] == "success"
+        await github.withdraw_pass(REPO, 1, HEAD, BASE, fingerprint)
+        assert fake.checks[0]["conclusion"] == "failure"
+        assert fake.checks[1]["conclusion"] == "success"
+        fake.body += "\nNew discussion"
+        revised = await github.fetch_context(REPO, 1, HEAD)
+        await github.publish("next", revised, decision())
+        await github.withdraw_pass(REPO, 1, HEAD, BASE, fingerprint)
+        assert fake.checks[0]["conclusion"] == "success"

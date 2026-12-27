@@ -8,6 +8,7 @@ import asyncio
 import json
 import os
 import sqlite3
+import stat
 import threading
 import time
 import uuid
@@ -40,10 +41,21 @@ class Store:
         def execute() -> T:
             with self._lock:
                 self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-                with closing(sqlite3.connect(self.directory / "agent.sqlite", timeout=10)) as db:
+                # Private storage, including on upgrade from the original mode.
+                path = self.directory / "agent.sqlite"
+                fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                        raise RuntimeError("Database must be an operator-owned regular file")
+                    os.fchmod(fd,0o600)
+                finally:
+                    os.close(fd)
+                with closing(sqlite3.connect(path, timeout=10)) as db:
                     with db:
                         db.row_factory = sqlite3.Row
                         db.execute("PRAGMA foreign_keys=ON")
+                        db.execute("PRAGMA secure_delete=ON")
                         return operation(db)
 
         return await asyncio.to_thread(execute)
@@ -87,6 +99,11 @@ class Store:
                     COMMIT;
                 """)
                 db.execute("PRAGMA foreign_keys=ON")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(runs)")}
+            if "reconciled" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN reconciled REAL NOT NULL DEFAULT 0")
+            if "evidence_pruned" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN evidence_pruned INTEGER NOT NULL DEFAULT 0")
             db.execute("CREATE INDEX IF NOT EXISTS runs_head ON runs(repository,pr_number,head_sha,created)")
             db.execute("UPDATE runs SET status='queued' WHERE status IN ('running','publishing')")
 
@@ -184,19 +201,66 @@ class Store:
         return await self._call(find)
 
     async def previous_pass(self, repository: str, number: int, head: str) -> dict[str, Any] | None:
-        """Only published, completed PASS runs may establish a review checkpoint."""
+        """Only the latest terminal generation, if a clean published PASS, is a checkpoint."""
         def find(db: sqlite3.Connection) -> dict[str, Any] | None:
-            for row in db.execute(
-                "SELECT * FROM runs WHERE repository=? AND pr_number=? AND head_sha!=? "
-                "AND status='completed' AND result IS NOT NULL AND publication IS NOT NULL "
-                "AND base_sha IS NOT NULL ORDER BY updated DESC",
-                (repository, number, head),
+            row = db.execute(
+                "SELECT * FROM runs WHERE repository=? AND pr_number=? "
+                "AND status IN ('completed','failed','cancelled') ORDER BY created DESC LIMIT 1",
+                (repository, number),
+            ).fetchone()
+            if (
+                row is not None and row["head_sha"] != head and row["status"] == "completed"
+                and row["result"] and row["publication"] and row["base_sha"]
             ):
-                if ReviewDecision.model_validate_json(row["result"]).decision == Decision.PASS:
+                decision = ReviewDecision.model_validate_json(row["result"])
+                # Even low-severity unresolved findings require full re-review.
+                if decision.decision == Decision.PASS and not decision.findings and not row["evidence_pruned"]:
                     return dict(row)
             return None
 
         return await self._call(find)
+
+    async def reconcile_candidates(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Bounded fair sweep, only the newest completed decision per PR/head."""
+        def candidates(db: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = db.execute(
+                """SELECT r.* FROM runs r
+                   WHERE r.status='completed' AND r.publication IS NOT NULL AND r.result IS NOT NULL
+                     AND json_extract(r.result,'$.decision')='pass'
+                     AND NOT EXISTS (SELECT 1 FROM runs n WHERE n.repository=r.repository
+                         AND n.pr_number=r.pr_number AND n.head_sha=r.head_sha
+                         AND n.status='completed' AND n.created>r.created)
+                   ORDER BY r.reconciled,r.created LIMIT ?""", (limit,),
+            )
+            return [dict(row) for row in rows]
+        return await self._call(candidates)
+
+    async def reconcile_checked(self, run_id: str) -> None:
+        await self._call(lambda db: db.execute("UPDATE runs SET reconciled=? WHERE id=?", (time.time(),run_id)))
+
+    async def prune_sensitive(self, days: int) -> int:
+        """Delete expired terminal evidence, retain minimal decision/replay metadata."""
+        def prune(db: sqlite3.Connection) -> int:
+            rows = db.execute(
+                """SELECT id,result FROM runs WHERE updated<? AND evidence_pruned=0
+                   AND status IN ('completed','failed','cancelled') ORDER BY updated LIMIT 100""",
+                (time.time() - days*86400,),
+            ).fetchall()
+            for row in rows:
+                result = row["result"]
+                minimal = (
+                    ReviewDecision(decision=ReviewDecision.model_validate_json(result).decision,gates=[])
+                    .model_dump_json() if result else None
+                )
+                db.execute("DELETE FROM audit WHERE run_id=?", (row["id"],))
+                db.execute(
+                    "UPDATE runs SET result=?, error=NULL, evidence_pruned=1 WHERE id=?",
+                    (minimal,row["id"]),
+                )
+                (self.directory / f"{row['id']}.jsonl").unlink(missing_ok=True)
+            return len(rows)
+        return await self._call(prune)
+
 
     async def claim(self, max_attempts: int) -> dict[str, Any] | None:
         def claim(db: sqlite3.Connection) -> dict[str, Any] | None:
@@ -258,7 +322,12 @@ class Store:
         ).fetchall()
         path = self.directory / f"{run_id}.jsonl"
         temporary = path.with_suffix(".tmp")
-        with temporary.open("w", encoding="utf-8") as output:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK,0o600)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise RuntimeError("Audit mirror must be a regular file")
+        os.fchmod(fd,0o600)
+        with os.fdopen(fd,"w",encoding="utf-8") as output:
             for row in events:
                 output.write(row[0] + "\n")
             output.flush()

@@ -112,12 +112,18 @@ class AuthenticationMiddleware:
         except UnicodeError:
             await reject(400, "Request target must use percent encoding")
             return
-        expected = sign(
-            self.settings.shared_secret, stamp, delivery, scope["method"], target, bytes(body)
-        )
-        if not hmac.compare_digest(signature, expected):
+        # The global key is operator-only. Workflow credentials authenticate
+        # exactly one repository; no caller-controlled repository header.
+        matched = False
+        repository = None
+        for repo, secret in [(None, self.settings.shared_secret), *self.settings.repository_secrets.items()]:
+            expected = sign(secret, stamp, delivery, scope["method"], target, bytes(body))
+            if hmac.compare_digest(signature, expected):
+                matched, repository = True, repo
+        if not matched:
             await reject(401, "Invalid signature")
             return
+        scope.setdefault("state", {})["repository_scope"] = repository
         scope.setdefault("state", {})["delivery"] = delivery
         scope["state"]["body_digest"] = hashlib.sha256(body).hexdigest()
         sent = False

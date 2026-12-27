@@ -87,6 +87,7 @@ class FakeGitHub:
         self.publications = []
         self.fail_publications = 0
         self.pending_checks = []
+        self.withdrawals = []
         self.secret_in_context = False
         self.auth_error = False
 
@@ -118,6 +119,9 @@ class FakeGitHub:
         assert await self.review_identity(repository, number) == (head, base, fingerprint)
         self.pending_checks.append((head, base, fingerprint))
         return 100
+
+    async def withdraw_pass(self, repository, number, head, base, fingerprint):
+        self.withdrawals.append((repository, number, head, base, fingerprint))
 
     async def publish(self, run_id, context, decision):
         if context.head_sha != self.head:
@@ -389,7 +393,7 @@ async def test_reused_delivery_with_different_content_is_rejected(tmp_path):
 async def test_audit_and_sha_lookup_require_auth_and_retain_redacted_evidence(tmp_path):
     gh = FakeGitHub()
     gh.secret_in_context = True
-    async with service(tmp_path, gh=gh) as (app, client, _, _, _):
+    async with service(tmp_path, gh=gh, audit_export=True) as (app, client, _, _, _):
         run_id = (await submit(client)).json()["run_id"]
         await wait_status(app.state.store, run_id)
         target = f"/v1/runs/{run_id}/audit"
@@ -559,13 +563,13 @@ async def test_checkpoint_only_published_completed_pass_and_reopen_retry(tmp_pat
                        result=ReviewDecision(decision=Decision.HUMAN, gates=[]).model_dump_json(),
                        publication='{"check_id":3,"comment_id":4}')
     prior = await store.previous_pass("org/repo", 7, "d"*40)
-    assert prior["head_sha"] == HEAD
+    assert prior is None
     retry, created, _ = await store.enqueue(
         event(NEW_HEAD).model_copy(update={"action":"reopened"}), "d-3", "hash-3", 10, "a"*40
     )
     assert created and retry["id"] != second["id"]
     assert retry["status"] == "queued" and retry["result"] is None
-    assert (await store.previous_pass("org/repo", 7, NEW_HEAD))["head_sha"] == HEAD
+    assert await store.previous_pass("org/repo", 7, NEW_HEAD) is None
 
 
 async def test_context_change_creates_new_generation_and_fences_old_worker(tmp_path):
@@ -645,3 +649,130 @@ async def test_fresh_same_head_admission_marks_pending_before_ack(tmp_path):
         sandbox.release.set()
         await wait_status(app.state.store, successor)
         assert len(gh.publications) == 2
+
+
+async def test_default_no_http_evidence_but_status_and_fresh_verify_work(tmp_path):
+    async with service(tmp_path) as (app, client, _, _, _):
+        response = await submit(client)
+        run_id = response.json()["run_id"]
+        assert response.json()["audit_url"] is None
+        await wait_status(app.state.store, run_id)
+        target = f"/v1/runs/{run_id}/audit"
+        assert (await client.get(target,headers=headers(target=target,method="GET"))).status_code == 404
+        target = f"/v1/runs/{run_id}"
+        status = await client.get(target,headers=headers(target=target,method="GET"))
+        assert json.loads(status.json()["result"]) == {"decision":"pass"}
+        assert status.json()["publication"] is True
+        target += "/verify"
+        assert (await client.get(target,headers=headers(target=target,method="GET"))).json()["verified"]
+
+
+async def test_scoped_credentials_do_not_cross_read_or_submit_repositories(tmp_path):
+    from pydantic import ValidationError
+
+    repo_key = "workflow-for-repo-only-012345678901234"
+    other_key = "workflow-for-other-only-012345678901234"
+    cfg = Settings(
+        shared_secret=SECRET, allowed_repositories=["org/repo","org/other"], data_dir=tmp_path,
+        repository_secrets={"org/repo":repo_key,"org/other":other_key},audit_export=True,
+    )
+    with pytest.raises(ValidationError):
+        Settings(shared_secret=SECRET, allowed_repositories=["org/repo","org/other"])
+    app = create_app(cfg,github=FakeGitHub(),sandbox=FakeSandbox(),llm_factory=FakeLLM)
+
+    def signed(key, target, method="GET", body=b""):
+        stamp = str(int(time.time()))
+        return {"content-type":"application/json","x-agent-timestamp":stamp,
+                "x-github-delivery":"repo-delivery",
+                "x-hub-signature-256":sign(key,stamp,"repo-delivery",method,target,body)}
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(base_url="http://agent.internal",
+                                     transport=httpx.ASGITransport(app=app)) as client:
+            body = event().model_dump_json().encode()
+            denied = await client.post("/v1/events",content=body,
+                                       headers=signed(other_key,"/v1/events","POST",body))
+            assert denied.status_code == 403
+            accepted = await client.post("/v1/events",content=body,
+                                        headers=signed(repo_key,"/v1/events","POST",body))
+            run_id=accepted.json()["run_id"]
+            await wait_status(app.state.store,run_id)
+            for target in (
+                f"/v1/runs/{run_id}",f"/v1/runs/{run_id}/verify",f"/v1/runs/{run_id}/audit",
+                f"/v1/runs?repository=org%2Frepo&pr_number=7&head_sha={HEAD}",
+            ):
+                assert (await client.get(target,headers=signed(other_key,target))).status_code == 404
+                assert (await client.get(target,headers=signed(repo_key,target))).status_code == 200
+
+
+async def test_reconciler_withdraws_stale_same_head_without_new_delivery(tmp_path):
+    async with service(tmp_path) as (app, client, gh, _, _):
+        run_id = (await submit(client)).json()["run_id"]
+        await wait_status(app.state.store,run_id)
+        gh.secret_in_context = True
+        await app.state.manager.reconcile_once()
+        assert gh.withdrawals and gh.withdrawals[-1][2] == HEAD
+        assert (await app.state.store.get(run_id))["status"] == "cancelled"
+        target = f"/v1/runs/{run_id}/verify"
+        assert (await client.get(target,headers=headers(target=target,method="GET"))).status_code == 409
+
+
+async def test_queue_full_never_preserves_known_stale_pass(tmp_path):
+    sandbox = FakeSandbox()
+    async with service(tmp_path, sandbox=sandbox, max_queue=1) as (app, client, gh, _, _):
+        original = (await submit(client)).json()["run_id"]
+        await wait_status(app.state.store, original)
+        sandbox.hold_heads.add(HEAD)
+        other = (await submit(client,number=8,delivery="other")).json()["run_id"]
+        await wait_status(app.state.store,other,"running")
+        gh.secret_in_context = True
+        response = await submit(client,delivery="changed-full")
+        assert response.status_code == 503
+        assert gh.withdrawals and (await app.state.store.get(original))["status"] == "cancelled"
+
+
+async def test_unreadable_context_removes_prior_pass_and_verify_fails(tmp_path):
+    async with service(tmp_path) as (app, client, gh, _, _):
+        run_id = (await submit(client)).json()["run_id"]
+        await wait_status(app.state.store,run_id)
+        gh.auth_error = True
+        target = f"/v1/runs/{run_id}/verify"
+        assert (await client.get(target,headers=headers(target=target,method="GET"))).status_code == 409
+        assert gh.withdrawals and (await app.state.store.get(run_id))["status"] == "cancelled"
+
+
+async def test_retention_purges_raw_evidence_but_keeps_decision_and_replay(tmp_path):
+    async with service(tmp_path, audit_export=True) as (app, client, _, _, _):
+        run_id = (await submit(client)).json()["run_id"]
+        store = app.state.store
+        await wait_status(store,run_id)
+        await store._call(lambda db: db.execute("UPDATE runs SET updated=? WHERE id=?",
+                                               (time.time()-30*86400,run_id)))
+        assert await store.prune_sensitive(7) == 1
+        assert not await store.audit_events(run_id)
+        assert not (tmp_path/f"{run_id}.jsonl").exists()
+        row = await store.get(run_id)
+        assert ReviewDecision.model_validate_json(row["result"]).decision == Decision.PASS
+        assert row["evidence_pruned"] == 1
+        assert await store.previous_pass("org/repo",7,NEW_HEAD) is None
+        target = f"/v1/runs/{run_id}/audit"
+        assert (await client.get(target,headers=headers(target=target,method="GET"))).status_code == 410
+        assert (await submit(client)).json()["run_id"] == run_id
+
+
+async def test_existing_world_readable_data_directory_refused(tmp_path):
+    tmp_path.chmod(0o755)
+    with pytest.raises(RuntimeError, match="private and operator-owned"):
+        async with service(tmp_path):
+            pytest.fail("Unsafe evidence directory must not be used")
+
+
+async def test_live_verify_with_changed_policy_withdraws_pass(tmp_path):
+    async with service(tmp_path) as (app, client, gh, _, _):
+        run_id = (await submit(client)).json()["run_id"]
+        await wait_status(app.state.store,run_id)
+        app.state.manager.policy_fingerprint = "0"*64
+        target = f"/v1/runs/{run_id}/verify"
+        assert (await client.get(target,headers=headers(target=target,method="GET"))).status_code == 409
+        assert gh.withdrawals
+        assert (await app.state.store.get(run_id))["status"] == "cancelled"

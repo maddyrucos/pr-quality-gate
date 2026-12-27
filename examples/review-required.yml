@@ -1,7 +1,9 @@
 # Copy to .github/workflows/review-required.yml in the trusted target project.
 # Enforce this workflow from trusted configuration (required workflow ruleset,
 # or protect workflow edits with CODEOWNERS and independent review).
-# Optional diagnostic only. Require Local PR Review from the installed review GitHub App instead.
+# Optional diagnostic only: a check cannot prove current discussion/base at merge time.
+# Use independent approval, protected current-base branch and an authenticated fresh /verify.
+# Never use the App check as sole authorization for merge.
 # No checkout, no private agent secrets, no self-hosted runner.
 name: PR review gate
 on:

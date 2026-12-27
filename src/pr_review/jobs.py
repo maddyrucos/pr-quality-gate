@@ -12,7 +12,7 @@ from typing import Any
 
 from .agent import ReviewAgent
 from .config import Settings
-from .github import GitHubClient, StaleHeadError
+from .github import GitHubClient, GitHubError, StaleHeadError
 from .llm import LLMClient
 from .models import Decision, GateResult, ReviewDecision
 from .sandbox import Sandbox
@@ -34,12 +34,14 @@ class JobManager:
         self.locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.execution_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.workers: list[asyncio.Task[None]] = []
+        self.reconciliation: asyncio.Task[None] | None = None
+        self.reconcile_degraded = False
         self.wakeup = asyncio.Event()
         self.stopping = False
         # Include trusted policy/model settings and the installed review code.
         # Operators must bump REVIEW_POLICY_REVISION when changing model weights
         # or toolchain contents in-place under the same name/path.
-        names = {"shared_secret", "github_private_key", "data_dir"}
+        names = {"shared_secret", "repository_secrets", "github_private_key", "data_dir"}
         material = settings.model_dump_json(exclude=names)
         digest = hashlib.sha256(material.encode())
         for path in sorted(Path(__file__).parent.glob("*.py")):
@@ -54,16 +56,22 @@ class JobManager:
         self.workers = [asyncio.create_task(self._worker()) for _ in range(self.settings.workers)]
         for task in self.workers:
             task.add_done_callback(self._worker_finished)
+        self.reconciliation = asyncio.create_task(self._reconcile_loop())
+        self.reconciliation.add_done_callback(self._worker_finished)
 
     def _worker_finished(self, task: asyncio.Task[None]) -> None:
         if not task.cancelled() and (error := task.exception()) is not None:
             logging.getLogger(__name__).error("Review worker stopped: %s", type(error).__name__)
 
     def healthy(self) -> bool:
-        return bool(self.workers) and all(not task.done() for task in self.workers)
+        return (bool(self.workers) and all(not task.done() for task in self.workers)
+                and self.reconciliation is not None and not self.reconciliation.done())
 
     async def stop(self) -> None:
         self.stopping = True
+        if self.reconciliation:
+            self.reconciliation.cancel()
+            await asyncio.gather(self.reconciliation, return_exceptions=True)
         for task in self.workers:
             task.cancel()
         for task in self.active.values():
@@ -81,6 +89,63 @@ class JobManager:
         except Exception as error:
             # Boundary isolation: record failure explicitly; never convert it to success.
             await self.store.audit(run_id, "sandbox_cancel_error", {"error": type(error).__name__})
+
+    @staticmethod
+    def is_pass(run: dict[str, Any] | None) -> bool:
+        return bool(run and run["status"] == "completed" and run["publication"] and run["result"]
+                    and ReviewDecision.model_validate_json(run["result"]).decision == Decision.PASS)
+
+    async def withdraw_run(self, run: dict[str, Any]) -> None:
+        # Caller holds the PR lock, preventing local publication/withdrawal races.
+        await self.github.withdraw_pass(run["repository"],run["pr_number"],run["head_sha"],
+                                        run["base_sha"],run["fingerprint"])
+        await self.store.audit(run["id"], "withdrawn", {"reason": "PR context or policy no longer verified"})
+        await self.store.update(run["id"], status="cancelled")
+
+    async def reconcile_once(self) -> None:
+        await self.store.prune_sensitive(self.settings.audit_retention_days)
+        self.reconcile_degraded = False
+        for row in await self.store.reconcile_candidates():
+            if row["repository"] not in self.settings.allowed_repositories:
+                self.reconcile_degraded = True
+                await self.store.reconcile_checked(row["id"])
+                continue
+            async with self.lock(row["repository"],row["pr_number"]):
+                # The candidate was selected before acquiring the PR lock.
+                live = await self.store.get(row["id"])
+                if not live or not self.is_pass(live):
+                    continue
+                latest = await self.store.find(row["repository"],row["pr_number"],row["head_sha"])
+                if latest and latest["id"] != row["id"] and self.is_pass(latest):
+                    # A fresher success owns the reconciled check.
+                    await self.store.reconcile_checked(row["id"])
+                    continue
+                try:
+                    identity = await self.github.review_identity(row["repository"],row["pr_number"])
+                except GitHubError:
+                    identity = None
+                try:
+                    if identity is not None and identity[0] != row["head_sha"]:
+                        # Old head checks cannot authorize the new SHA. Keep this
+                        # checkpoint, but sweep it again if the branch returns.
+                        pass
+                    elif (
+                        identity != (row["head_sha"],row["base_sha"],row["fingerprint"])
+                        or row["policy_fingerprint"] != self.policy_fingerprint
+                        or latest is None or latest["id"] != row["id"]
+                    ):
+                        await self.withdraw_run(row)
+                except GitHubError:
+                    self.reconcile_degraded = True
+                    logging.getLogger(__name__).warning("Could not withdraw a stale review check")
+                finally:
+                    await self.store.reconcile_checked(row["id"])
+
+    async def _reconcile_loop(self) -> None:
+        while not self.stopping:
+            # First tick is delayed so startup remains bounded by local DB setup.
+            await asyncio.sleep(self.settings.reconcile_seconds)
+            await self.reconcile_once()
 
     async def _worker(self) -> None:
         while not self.stopping:
@@ -136,6 +201,7 @@ class JobManager:
                 context = await self.github.fetch_context(
                     run["repository"], run["pr_number"], run["head_sha"], **kwargs
                 )
+                context = context.model_copy(update={"execution_id": run_id})
                 fingerprint = context.discussion_fingerprint()
                 if (run.get("fingerprint") is not None and run["fingerprint"] != fingerprint
                     or run.get("base_sha") is not None and run["base_sha"] != context.base_sha
@@ -166,9 +232,10 @@ class JobManager:
                     # Cleanup must succeed before a passing result can be published.
                     await release_execution()
                     execution_released = True
-                    decision.artifacts.append(
-                        f"{self.settings.public_url.rstrip('/')}/v1/runs/{run_id}/audit"
-                    )
+                    if self.settings.audit_export:
+                        decision.artifacts.append(
+                            f"{self.settings.public_url.rstrip('/')}/v1/runs/{run_id}/audit"
+                        )
                     await self.store.update(run_id, result=decision.model_dump_json())
                 async with self.lock(run["repository"], run["pr_number"]):
                     current = await self.store.get(run_id)
