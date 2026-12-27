@@ -1011,3 +1011,107 @@ async def test_lost_response_restart_same_context_republishes_saved_decision(tmp
         assert not models  # retry persisted decision, never rerun the model
         assert len(gh.attempted_publications) == 2
         assert (await client.get("/healthz")).status_code == 200
+
+
+async def test_partial_intent_schema_recovers_saved_failed_pass_with_concurrent_startup(tmp_path):
+    store = Store(tmp_path,Redactor([]))
+    await store.initialize()
+    row,_,_ = await store.enqueue(event(),"partial","digest",10,"a"*40,"b"*64,"c"*64)
+    await store.update(row["id"],status="failed",result=ReviewDecision(decision=Decision.PASS,gates=[]).model_dump_json())
+
+    def partial(db):
+        db.execute("DROP INDEX runs_reconcile_errors")
+        db.execute("ALTER TABLE runs DROP COLUMN reconcile_error")
+        db.execute("ALTER TABLE runs DROP COLUMN mirror_pruned")
+        db.execute("PRAGMA user_version=0")
+
+    await store._call(partial)
+    # This is the previously reproducible partially committed ALTER.
+    assert (await store.get(row["id"]))["pass_intent"] == 0
+    await asyncio.gather(store.initialize(),Store(tmp_path,Redactor([])).initialize())
+    recovered = await store.get(row["id"])
+    assert recovered["pass_intent"] and recovered["reconcile_error"]
+    assert recovered["status"] == "failed"
+    assert (await store.reconcile_candidates())[0]["id"] == row["id"]
+    assert await store.has_reconciliation_errors()
+
+
+async def test_interrupted_migration_rolls_back_columns_and_backfill(tmp_path,monkeypatch):
+    import sqlite3
+
+    store = Store(tmp_path,Redactor([]))
+    await store.initialize()
+    row,_,_ = await store.enqueue(event(),"crash-migrate","digest",10,"a"*40,"b"*64,"c"*64)
+    await store.update(row["id"],status="cancelled",result=ReviewDecision(decision=Decision.PASS,gates=[]).model_dump_json())
+
+    def old_schema(db):
+        db.execute("DROP INDEX runs_reconcile")
+        db.execute("DROP INDEX runs_reconcile_errors")
+        for column in ("pass_intent","reconcile_error","mirror_pruned"):
+            db.execute(f"ALTER TABLE runs DROP COLUMN {column}")
+        db.execute("PRAGMA user_version=0")
+    await store._call(old_schema)
+    original_connect = sqlite3.connect
+
+    class InterruptedConnection(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            result = super().execute(sql,*args,**kwargs)
+            if sql.startswith("ALTER TABLE runs ADD COLUMN pass_intent"):
+                raise RuntimeError("Synthetic interruption immediately after DDL")
+            return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3,"connect",lambda *a,**kw: original_connect(*a,factory=InterruptedConnection,**kw))
+        with pytest.raises(RuntimeError,match="Synthetic interruption"):
+            await store.initialize()
+    columns = await store._call(lambda db: [r["name"] for r in db.execute("PRAGMA table_info(runs)")])
+    assert "pass_intent" not in columns  # DDL really rolled back, no half-added marker
+    assert await store._call(lambda db: db.execute("PRAGMA user_version").fetchone()[0]) == 0
+    await store.initialize()
+    assert (await store.get(row["id"]))["pass_intent"]
+    assert await store.has_reconciliation_errors()
+
+
+async def test_complete_schema_restart_does_not_reactivate_retired_pass(tmp_path):
+    store = Store(tmp_path,Redactor([]))
+    await store.initialize()
+    row,_,_ = await store.enqueue(event(),"retired","digest",10,"a"*40,"b"*64,"c"*64)
+    await store.update(row["id"],result=ReviewDecision(decision=Decision.PASS,gates=[]).model_dump_json())
+    assert await store.begin_publication(row["id"],Decision.PASS)
+    await store.resolve_pass_intent(row["id"])
+    # The previously shipped complete schema had no version marker.
+    await store._call(lambda db: db.execute("PRAGMA user_version=0"))
+    await store.initialize()
+    await store.initialize()
+    retired = await store.get(row["id"])
+    assert retired["status"] == "cancelled" and not retired["pass_intent"]
+    assert not await store.has_reconciliation_errors()
+    assert not await store.reconcile_candidates()
+
+
+async def test_original_schema_rebuild_keeps_foreign_key_evidence(tmp_path):
+    store = Store(tmp_path,Redactor([]))
+    def legacy(db):
+        db.execute("""CREATE TABLE runs (
+            id TEXT PRIMARY KEY, repository TEXT NOT NULL, pr_number INTEGER NOT NULL,
+            head_sha TEXT NOT NULL, base_sha TEXT, status TEXT NOT NULL,
+            created REAL NOT NULL, updated REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+            result TEXT,error TEXT,publication TEXT,available REAL NOT NULL DEFAULT 0,
+            UNIQUE(repository,pr_number,head_sha))""")
+        db.execute("CREATE TABLE deliveries(id TEXT PRIMARY KEY,digest TEXT NOT NULL,run_id TEXT REFERENCES runs(id))")
+        db.execute("CREATE TABLE audit(seq INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT REFERENCES runs(id),event TEXT NOT NULL)")
+        rid = "1"*32
+        result = ReviewDecision(decision=Decision.PASS,gates=[]).model_dump_json()
+        db.execute(
+            "INSERT INTO runs(id,repository,pr_number,head_sha,base_sha,status,created,updated,result) VALUES(?,?,?,?,?,?,?,?,?)",
+            (rid,"org/repo",7,HEAD,"a"*40,"failed",1,1,result),
+        )
+        db.execute("INSERT INTO deliveries VALUES(?,?,?)",("legacy-delivery","digest",rid))
+        db.execute("INSERT INTO audit(run_id,event) VALUES(?,?)",(rid,'{"kind":"synthetic"}'))
+    await store._call(legacy)
+    await store.initialize()
+    row = await store.get("1"*32)
+    assert row["pass_intent"] and row["reconcile_error"]
+    assert await store.audit_events(row["id"]) == [{"kind":"synthetic"}]
+    assert (await store.enqueue(event(),"legacy-delivery","digest",10))[0]["id"] == row["id"]
+    assert not await store._call(lambda db: db.execute("PRAGMA foreign_key_check").fetchall())

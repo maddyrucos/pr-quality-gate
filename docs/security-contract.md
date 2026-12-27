@@ -21,6 +21,10 @@
   Acknowledge and clear that marker atomically with the completed publication.
   Ambiguous responses/process interruption cannot drop this candidate; upgrade
   conservatively marks existing saved PASS rows that may have been exposed.
+  SQLite startup acquires an immediate write transaction before schema checks;
+  alterations, backfill, recovery and migration version commit together. Repair
+  partially added legacy intent columns conservatively; do not re-enable
+  positively retired intents from a complete previous schema.
   Only the exact prior App-owned check and context can be withdrawn; never
   change another App's result or a newer context. A verified newer acknowledged
   same-external-ID success retires the older intent without withdrawing it. On context retrieval failure,
@@ -83,3 +87,8 @@ isolation. Test those explicitly in a disposable private repository before use.
    restart; health is 503 until the withdrawal is confirmed/resolved.
 10. No GitHub credentials: expiry still runs periodically and removes exact
     expired .jsonl/.tmp files while preserving unrelated filesystem entries.
+
+11. Interrupt schema upgrade immediately after ALTER: the transaction rolls back
+    the column and version marker; retry/backfill recovers saved ambiguous PASS.
+    A prior partially committed column is repaired even with concurrent startup
+    checks; complete-schema restart preserves retired intents and original FK evidence.

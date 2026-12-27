@@ -62,65 +62,105 @@ class Store:
 
     async def initialize(self) -> None:
         def initialize(db: sqlite3.Connection) -> None:
-            db.executescript("""
-                PRAGMA journal_mode=WAL;
-                CREATE TABLE IF NOT EXISTS runs (
-                    id TEXT PRIMARY KEY, repository TEXT NOT NULL, pr_number INTEGER NOT NULL,
-                    head_sha TEXT NOT NULL, base_sha TEXT, fingerprint TEXT, policy_fingerprint TEXT, status TEXT NOT NULL,
-                    created REAL NOT NULL, updated REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-                    result TEXT, error TEXT, publication TEXT, available REAL NOT NULL DEFAULT 0);
-                CREATE TABLE IF NOT EXISTS deliveries (
-                    id TEXT PRIMARY KEY, digest TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES runs(id));
-                CREATE TABLE IF NOT EXISTS audit (
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id),
-                    event TEXT NOT NULL);
-                CREATE INDEX IF NOT EXISTS audit_run ON audit(run_id, seq);
-            """)
-            # Upgrade old single-row-per-head databases without dropping audit or delivery IDs.
-            columns = {row["name"] for row in db.execute("PRAGMA table_info(runs)")}
-            if "fingerprint" not in columns:
-                db.commit()
-                db.execute("PRAGMA foreign_keys=OFF")
-                db.executescript("""
-                    BEGIN IMMEDIATE;
-                    CREATE TABLE runs_v2 (
+            # journal_mode cannot change inside a transaction. The schema reads,
+            # DDL, backfill, version marker and recovery below must share one
+            # explicit write transaction. executescript would implicitly commit.
+            for attempt in range(5):
+                try:
+                    db.execute("PRAGMA journal_mode=WAL")
+                    break
+                except sqlite3.OperationalError as error:
+                    if error.sqlite_errorcode not in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED) or attempt == 4:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+            # The original runs table may need a rebuild referenced by FKs.
+            # Check all foreign keys before committing; restore enforcement
+            # outside the transaction even on an interrupted migration.
+            db.execute("PRAGMA foreign_keys=OFF")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                db.execute("""
+                    CREATE TABLE IF NOT EXISTS runs (
                         id TEXT PRIMARY KEY, repository TEXT NOT NULL, pr_number INTEGER NOT NULL,
-                        head_sha TEXT NOT NULL, base_sha TEXT, fingerprint TEXT,
-                        policy_fingerprint TEXT, status TEXT NOT NULL,
-                        created REAL NOT NULL, updated REAL NOT NULL,
-                        attempts INTEGER NOT NULL DEFAULT 0, result TEXT, error TEXT,
-                        publication TEXT, available REAL NOT NULL DEFAULT 0);
-                    INSERT INTO runs_v2(id,repository,pr_number,head_sha,base_sha,status,
-                            created,updated,attempts,result,error,publication,available)
-                        SELECT id,repository,pr_number,head_sha,base_sha,status,
-                            created,updated,attempts,result,error,publication,available FROM runs;
-                    DROP TABLE runs;
-                    ALTER TABLE runs_v2 RENAME TO runs;
-                    COMMIT;
+                        head_sha TEXT NOT NULL, base_sha TEXT, fingerprint TEXT, policy_fingerprint TEXT, status TEXT NOT NULL,
+                        created REAL NOT NULL, updated REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                        result TEXT, error TEXT, publication TEXT, available REAL NOT NULL DEFAULT 0)
                 """)
+                db.execute("""
+                    CREATE TABLE IF NOT EXISTS deliveries (
+                        id TEXT PRIMARY KEY, digest TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES runs(id))
+                """)
+                db.execute("""
+                    CREATE TABLE IF NOT EXISTS audit (
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id),
+                        event TEXT NOT NULL)
+                """)
+                db.execute("CREATE INDEX IF NOT EXISTS audit_run ON audit(run_id, seq)")
+                # Re-read schema only AFTER obtaining the database write lock.
+                columns = {row["name"] for row in db.execute("PRAGMA table_info(runs)")}
+                if "fingerprint" not in columns:
+                    db.execute("""
+                        CREATE TABLE runs_v2 (
+                            id TEXT PRIMARY KEY, repository TEXT NOT NULL, pr_number INTEGER NOT NULL,
+                            head_sha TEXT NOT NULL, base_sha TEXT, fingerprint TEXT,
+                            policy_fingerprint TEXT, status TEXT NOT NULL,
+                            created REAL NOT NULL, updated REAL NOT NULL,
+                            attempts INTEGER NOT NULL DEFAULT 0, result TEXT, error TEXT,
+                            publication TEXT, available REAL NOT NULL DEFAULT 0)
+                    """)
+                    db.execute("""
+                        INSERT INTO runs_v2(id,repository,pr_number,head_sha,base_sha,status,
+                                created,updated,attempts,result,error,publication,available)
+                            SELECT id,repository,pr_number,head_sha,base_sha,status,
+                                created,updated,attempts,result,error,publication,available FROM runs
+                    """)
+                    db.execute("DROP TABLE runs")
+                    db.execute("ALTER TABLE runs_v2 RENAME TO runs")
+                columns = {row["name"] for row in db.execute("PRAGMA table_info(runs)")}
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version > 1:
+                    raise RuntimeError("Unsupported evidence store schema")
+                # Recover an interrupted upgrade of the previous non-atomic
+                # migration even if pass_intent was already added by that run.
+                incomplete_intent = not {"pass_intent", "reconcile_error", "mirror_pruned"} <= columns
+                for name, definition in (
+                    ("reconciled", "REAL NOT NULL DEFAULT 0"),
+                    ("evidence_pruned", "INTEGER NOT NULL DEFAULT 0"),
+                    ("pass_intent", "INTEGER NOT NULL DEFAULT 0"),
+                    ("reconcile_error", "INTEGER NOT NULL DEFAULT 0"),
+                    ("mirror_pruned", "INTEGER NOT NULL DEFAULT 0"),
+                ):
+                    if name not in columns:
+                        db.execute(f"ALTER TABLE runs ADD COLUMN {name} {definition}")
+                if incomplete_intent:
+                    # No reliable intent marker yet. Conservatively migrate
+                    # every saved PASS, even failed/cancelled unacknowledged ones.
+                    db.execute("UPDATE runs SET pass_intent=1 WHERE json_extract(result,'$.decision')='pass'")
+                elif version == 0:
+                    # Complete prior schema: never reactivate a positively
+                    # retired (cancelled) intent. Recover non-cancelled saved
+                    # PASS rows that could have missed the earlier backfill.
+                    db.execute(
+                        "UPDATE runs SET pass_intent=1 WHERE pass_intent=0 AND status!='cancelled' "
+                        "AND json_extract(result,'$.decision')='pass'"
+                    )
+                db.execute(
+                    "UPDATE runs SET reconcile_error=1 WHERE pass_intent=1 "
+                    "AND (status!='completed' OR publication IS NULL)"
+                )
+                db.execute("CREATE INDEX IF NOT EXISTS runs_reconcile ON runs(pass_intent,reconciled,created)")
+                db.execute("CREATE INDEX IF NOT EXISTS runs_reconcile_errors ON runs(reconcile_error) WHERE reconcile_error=1")
+                db.execute("CREATE INDEX IF NOT EXISTS runs_head ON runs(repository,pr_number,head_sha,created)")
+                db.execute("UPDATE runs SET status='queued' WHERE status IN ('running','publishing')")
+                db.execute("PRAGMA user_version=1")
+                if db.execute("PRAGMA foreign_key_check").fetchone():
+                    raise RuntimeError("Invalid evidence store foreign keys")
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+            finally:
                 db.execute("PRAGMA foreign_keys=ON")
-            columns = {row["name"] for row in db.execute("PRAGMA table_info(runs)")}
-            if "reconciled" not in columns:
-                db.execute("ALTER TABLE runs ADD COLUMN reconciled REAL NOT NULL DEFAULT 0")
-            if "evidence_pruned" not in columns:
-                db.execute("ALTER TABLE runs ADD COLUMN evidence_pruned INTEGER NOT NULL DEFAULT 0")
-            if "pass_intent" not in columns:
-                db.execute("ALTER TABLE runs ADD COLUMN pass_intent INTEGER NOT NULL DEFAULT 0")
-                # The previous schema had no intent marker. Conservatively migrate
-                # every saved PASS, including a failed/cancelled unacknowledged one.
-                db.execute("UPDATE runs SET pass_intent=1 WHERE json_extract(result,'$.decision')='pass'")
-            if "reconcile_error" not in columns:
-                db.execute("ALTER TABLE runs ADD COLUMN reconcile_error INTEGER NOT NULL DEFAULT 0")
-            if "mirror_pruned" not in columns:
-                db.execute("ALTER TABLE runs ADD COLUMN mirror_pruned INTEGER NOT NULL DEFAULT 0")
-            db.execute(
-                "UPDATE runs SET reconcile_error=1 WHERE pass_intent=1 "
-                "AND (status!='completed' OR publication IS NULL)"
-            )
-            db.execute("CREATE INDEX IF NOT EXISTS runs_reconcile ON runs(pass_intent,reconciled,created)")
-            db.execute("CREATE INDEX IF NOT EXISTS runs_reconcile_errors ON runs(reconcile_error) WHERE reconcile_error=1")
-            db.execute("CREATE INDEX IF NOT EXISTS runs_head ON runs(repository,pr_number,head_sha,created)")
-            db.execute("UPDATE runs SET status='queued' WHERE status IN ('running','publishing')")
 
         await self._call(initialize)
 
