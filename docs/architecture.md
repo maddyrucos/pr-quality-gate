@@ -103,3 +103,7 @@ The GitHub client signs RS256 App JWTs and exchanges them for short-lived instal
 - **Future runner:** the runner must submit event metadata without exposing HMAC credentials to a PR-controlled workflow. Forks are denied by local execution; sender workflow trust, secret availability, and private network reachability still require explicit integration design and validation.
 
 See the [security contract](security-contract.md) for generation, repository authorization, evidence retention and bounded stale PASS withdrawal invariants.
+
+## Optional security reference routing
+
+The local security reviewer can opt in to an operator-owned, ranked MITRE CWE card catalog; routing uses only bounded pinned change samples and inserts static advice into the security system message, under the original context limit. No extra inference or gate. See the [design and evaluation plan](security-knowledge.md) and [normative scenarios](../openspec/specs/security-knowledge/spec.md). Hosted review remains unchanged.

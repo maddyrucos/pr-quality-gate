@@ -96,6 +96,7 @@ Environment is read at startup; changing `.env` requires a restart. Allowlists a
 | `AGENT_MAX_ATTEMPTS`            | `3`                        | Durable job attempt cap; 1–5.                                                                                |
 | `LLM_BASE_URL`                  | `http://localhost:1234/v1` | Trusted local LM Studio API origin.                                                                          |
 | `LLM_MODEL`                     | `Gemma-4-E4B`              | Exact model identifier; illustrative default, replace as needed.                                             |
+| `SECURITY_KNOWLEDGE_ENABLED`   | `false`                   | Experimental local-only CWE reference cards; advisory, no extra model calls.                              |
 | `GITHUB_APP_ID`                 | Empty                      | App ID; empty disables processing.                                                                           |
 | `GITHUB_APP_PRIVATE_KEY`        | Empty                      | Path to an operator-owned RSA PEM file, read at startup.                                                     |
 | `GITHUB_APP_PRIVATE_KEY_BASE64` | Empty                      | Base64-encoded PEM alternative; path takes precedence.                                                       |
@@ -278,3 +279,7 @@ GitHub comments require their own policies. Set storage quotas and monitor disk.
 See [security contract](docs/security-contract.md) and [VPS readiness checklist](docs/vps-readiness.md).
 This public repository runs only ordinary GitHub-hosted CI; the previous
 private self-hosted dispatch sample lives under examples and must not be enabled here.
+
+## Optional security knowledge cards
+
+For trusted private local review only, set `SECURITY_KNOWLEDGE_ENABLED=true` to experiment with bounded context selection from the pinned MITRE CWE Top 25:2026, grouped by security concepts and cross-referenced to OWASP Top 10:2025. The security reviewer receives up to five relevant operator-owned defensive reference cards based on the pinned diff; the normal review and evidence limits remain unchanged. Disabled by default; no extra model calls, no hosted change, no proof of improved model accuracy. See [research, architecture, tradeoffs and evaluation plan](docs/security-knowledge.md) ([RU](docs/security-knowledge.ru.md)).
