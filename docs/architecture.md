@@ -32,7 +32,7 @@ flowchart LR
 | `config.py` | Operator-owned configuration, startup credential loading, bounds. |
 | `auth.py` | Constant-time HMAC verification, 5-minute timestamp window, peer allowlist, body/rate limits. |
 | `app.py` | HTTP schemas/routes, authoritative-head admission, single-process ownership lock. |
-| `store.py` | SQLite transactions, deterministic run IDs, replay records, queue/recovery, canonical redacted audit. |
+| `store.py` | SQLite transactions, generation-specific run IDs, replay records, queue/recovery, canonical redacted audit and retention. |
 | `jobs.py` | Async worker budget, supersession, timeout/retries, stored-decision publication. |
 | `github.py` | App JWT, installation tokens, pinned snapshots and config, reconciliation of checks/comments. |
 | `analysis.py` | Static path policy, template parsing, test discovery/mapping, weakening and coverage calculations. |
@@ -48,7 +48,7 @@ flowchart LR
 | `local_test_driver.py` | Load the operator's Python test harness before exposing trusted repository imports. |
 | `models.py` | Closed Pydantic boundaries and result schemas. |
 
-With `EXECUTION_BACKEND=trusted_local`, project tests execute as host subprocesses from a private temporary snapshot. Configuration parsing and diff analysis remain static operations. Syntax checks do not execute project code, while tests deliberately do. The default unavailable adapter still fails closed.
+With `EXECUTION_BACKEND=trusted_local` and explicit unisolated-execution acknowledgement, project tests execute as host subprocesses from a private temporary snapshot. Configuration parsing and diff analysis remain static operations. Syntax checks do not execute project code, while tests deliberately do. The default unavailable adapter still fails closed.
 
 ## Execution order
 
@@ -61,13 +61,13 @@ With `EXECUTION_BACKEND=trusted_local`, project tests execute as host subprocess
 7. The local MVP reports coverage unavailable; committed reports are never trusted. Use mapped test changes as an advisory fallback; missing mapping requests review. Required coverage policy blocks executable changes when collection is unavailable.
 8. Only after gates 0–5 pass, run security and bug reviewers concurrently. Each validates structured findings against pinned changed-file content. Deleted code can be cited using preimage lines, identified in evidence. Both reviewers are cancelled and joined before completing a failed/cancelled run.
 9. Aggregate findings: critical/high confidence ≥0.8 blocks; medium, lower-confidence high, and lower-confidence critical require human review; low findings remain comments. If still passing, the coordinator inspects or finalizes through tools.
-10. Publish only the server-computed ledger result. The model cannot provide a replacement decision to `post_github_decision`. The job manager reconciles and updates one check and one comment per run ID.
+10. Publish only the server-computed ledger result. The model cannot provide a replacement decision to `post_github_decision`. The job manager reconciles and updates one check and one comment per repository/PR/head identity, while execution state belongs to the individual run generation.
 
 The 30-step limit includes mandatory tool calls and both reviewer tool calls, leaving only the remainder for discretionary ReAct steps. LLM intent/reviewer HTTP requests are separately bounded. Tool observations and a brief action rationale are audited; hidden reasoning fields are excluded.
 
 ## Execution and trust boundaries
 
-The execution interface provides `check_syntax(context)`, `run_tests(context, commands, full=...)`, `coverage(context)`, and `cancel(run_id)`. The local backend additionally releases cached snapshot state after a job. Its trust inputs are authoritative GitHub PR metadata and operator allowlists, never author/repository claims supplied by the workflow.
+The execution interface provides `check_syntax(context)`, `run_tests(context, commands, full=...)`, `coverage(context)`, and `cancel(run_id)`. The local backend additionally releases cached snapshot state after a job. Its trust inputs are authoritative GitHub PR metadata and operator allowlists, never author/repository claims supplied by the workflow. The service passes its persisted run generation as the local execution identity, excluding it from model context.
 
 The local adapter materializes a SHA-verified complete snapshot into a fresh private directory for each command. It rejects unsafe/nonregular paths and case-folded Unicode filename collisions. Every command receives separate writable repository, HOME, temporary directories, and an environment constructed from a small explicit allowlist. It does not forward the agent's GitHub credentials, HMAC secret, proxy variables, SSH-agent socket, or runtime preload options.
 
@@ -96,8 +96,10 @@ The GitHub client signs RS256 App JWTs and exchanges them for short-lived instal
 - **Audit:** redaction is best effort for arbitrary unknown secrets. Logs retain source evidence and can contain sensitive business data. SQLite is the audit authority, not a tamper-proof external evidence store. JSONL mirrors are convenience exports.
 - **Reproducibility:** pinned source, stored model responses, and stored final decisions make a run explainable. Temperature zero does not make model hardware/runtime behavior mathematically deterministic. Record loaded model/build configuration operationally.
 - **Identity/re-runs:** one run per repository/PR/head SHA. Editing the PR body, linked issue, policy, or model configuration does not re-run the same head. To request a new review, push a new commit. No administrative rerun endpoint is implemented.
-- **Base-branch advances:** a completed head-scoped result is not automatically invalidated when the base advances. The future GitHub integration must require an up-to-date branch or a correctly integrated merge queue and rerun on the relevant merge/head identity. Head-only checks cannot establish compatibility with every future base.
+- **Base/discussion advances:** before new admission, fresh verification and bounded reconciliation, a known stale same-head PASS is withdrawn when GitHub permits. The interval before detection and API downtime are unavoidable; require independent review, up-to-date base and fresh signed verification. No atomic merge or merge queue integration.
 - **Concurrency:** one Uvicorn process owns a data directory with `flock`; async job workers provide concurrency. This is a local durable queue, not a distributed/HA scheduler. Never share its SQLite directory over a network filesystem.
 - **Publication:** idempotency uses an external ID/comment marker plus App identity, serialized publication, and reconciliation. GitHub does not provide an atomic transaction spanning check and comment creation. Ambiguous writes are reconciled on job retry; duplicate discovered publications fail closed for operator investigation.
-- **Merge protection:** `neutral` counts as a successful required check at GitHub. Human-review decisions therefore need a separate failure-producing required workflow/manual gate. This service never merges PRs.
+- **Merge protection:** `neutral` counts as a successful required check at GitHub. Local HUMAN maps to failure; hosted neutral advisory must never be treated as an enforcing check. This service never merges PRs.
 - **Future runner:** the runner must submit event metadata without exposing HMAC credentials to a PR-controlled workflow. Forks are denied by local execution; sender workflow trust, secret availability, and private network reachability still require explicit integration design and validation.
+
+See the [security contract](security-contract.md) for generation, repository authorization, evidence retention and bounded stale PASS withdrawal invariants.

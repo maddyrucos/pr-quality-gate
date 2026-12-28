@@ -1,5 +1,8 @@
 # Copy to .github/workflows/review-pr.yml in a PRIVATE, trusted target repository.
 # Never give untrusted PRs access to this runner or checkout/execute head code here.
+# Never register this persistent runner in a public repo. Configure repository-scoped HMAC.
+# Comments/reviews/base pushes may not trigger this workflow: manually resubmit fresh identity.
+# Never use the App check alone for automatic merge; fresh /verify is point-in-time only.
 # This submission job is NOT a required status: pull_request_target runs on the base SHA.
 # Require Local PR Review from the installed review GitHub App on PR head SHA.
 name: PR review submission

@@ -814,6 +814,46 @@ class GitHubClient:
                 raise GitHubError("GitHub did not confirm the pending review check")
             return int(check["id"])
 
+    async def withdraw_pass(self, repository: str, number: int, head: str,
+                            base: str | None, fingerprint: str | None) -> None:
+        """Withdraw only our exact prior head/context's completed success.
+
+        This deliberately does not require the new discussion to be fetchable:
+        overflow, deleted PRs or failed context retrieval must not preserve PASS.
+        """
+        async with self._publish_lock:
+            token = await self._token(repository)
+            prefix = "local-pr-review:" + hashlib.sha256(
+                run_key(repository, number, head).encode()
+            ).hexdigest()
+            expected = f"{prefix}:{base}:{fingerprint}" if base and fingerprint else prefix
+            checks = await self._pages(
+                f"/repos/{repository}/commits/{head}/check-runs", token, "check_runs"
+            )
+            for item in checks:
+                if (
+                    item.get("name") != "Local PR Review" or item.get("head_sha") != head
+                    or str((item.get("app") or {}).get("id")) != self.app_id
+                    or item.get("external_id") != expected
+                    or item.get("status") != "completed" or item.get("conclusion") != "success"
+                ):
+                    continue
+                updated = await self._request(
+                    "PATCH", f"/repos/{repository}/check-runs/{int(item['id'])}", token,
+                    payload={
+                        "name": "Local PR Review", "status": "completed", "conclusion": "failure",
+                        "external_id": expected,
+                        "output": {"title": "Review expired", "summary":
+                                   "PR context or trusted review policy is no longer verified. Submit a fresh review."},
+                    },
+                )
+                if (
+                    updated.get("status") != "completed" or updated.get("conclusion") != "failure"
+                    or updated.get("head_sha") != head or updated.get("external_id") != expected
+                    or str((updated.get("app") or {}).get("id")) != self.app_id
+                ):
+                    raise GitHubError("GitHub did not confirm the stale PASS withdrawal")
+
     async def publish(
         self, run_id: str, context: PRContext, decision: ReviewDecision
     ) -> dict[str, int]:
@@ -956,7 +996,7 @@ def render_decision(context: PRContext, decision: ReviewDecision) -> str:
         links += decision.coverage.artifacts
     lines.extend(f"- {link}" for link in links)
     if not links:
-        lines.append("No external artifacts; authenticated audit API contains full evidence.")
+        lines.append("No external artifacts; private operator evidence is available subject to retention and export policy.")
     result = "\n".join(lines)
     result = "".join(
         char for char in result if char in "\n\t" or not unicodedata.category(char).startswith("C")
@@ -966,6 +1006,6 @@ def render_decision(context: PRContext, decision: ReviewDecision) -> str:
         # Never silently truncate security decisions; the audit remains authoritative.
         result = (
             result.encode()[:58_000].decode("utf-8", errors="ignore")
-            + "\n\nSummary truncated; retrieve the full authenticated audit log."
+            + "\n\nSummary truncated; consult the private operator audit if retained."
         )
     return result

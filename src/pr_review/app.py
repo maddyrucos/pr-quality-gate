@@ -2,6 +2,8 @@
 
 import asyncio
 import fcntl
+import os
+import stat
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,7 +19,7 @@ from .github import GitHubClient, GitHubError
 from .jobs import JobManager
 from .llm import LLMClient
 from .local_execution import TrustedLocalExecution
-from .models import Decision, Event, ReviewDecision
+from .models import Event, ReviewDecision
 from .redaction import Redactor
 from .sandbox import Sandbox, UnavailableSandbox
 from .store import QueueFull, ReplayError, Store
@@ -25,7 +27,14 @@ from .store import QueueFull, ReplayError, Store
 
 def _own_directory(directory: Path) -> IO[str]:
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    handle = (directory / "service.lock").open("w")
+    st = directory.stat()
+    if directory.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise RuntimeError("Data directory must be private and operator-owned (0700)")
+    fd = os.open(directory / "service.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,0o600)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise RuntimeError("Service lock must be a regular file")
+    handle = os.fdopen(fd,"w")
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
@@ -44,14 +53,23 @@ def create_app(
     llm_factory: Callable[[], LLMClient] | None = None,
 ) -> FastAPI:
     config = settings or Settings.from_env()
-    redactor = Redactor([config.shared_secret, config.github_private_key])
+    redactor = Redactor([config.shared_secret, config.github_private_key, *config.repository_secrets.values()])
     store = Store(config.data_dir, redactor)
+
+    async def retain_evidence() -> None:
+        while True:
+            await asyncio.sleep(config.reconcile_seconds)
+            await store.prune_sensitive(config.audit_retention_days)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         ownership = await asyncio.to_thread(_own_directory, config.data_dir)
+        retention_task: asyncio.Task[None] | None = None
         try:
             await store.initialize()
+            await store.prune_sensitive(config.audit_retention_days)
+            retention_task = asyncio.create_task(retain_evidence())
+            app.state.retention_task = retention_task
             async with (
                 httpx.AsyncClient(
                     base_url=config.github_api_url.rstrip("/") + "/",
@@ -94,6 +112,7 @@ def create_app(
                 )
                 app.state.manager, app.state.github = manager, gh
                 if manager:
+                    manager.reconcile_degraded = await store.has_reconciliation_errors()
                     manager.start()
                 try:
                     yield
@@ -101,6 +120,9 @@ def create_app(
                     if manager:
                         await manager.stop()
         finally:
+            if retention_task is not None:
+                retention_task.cancel()
+                await asyncio.gather(retention_task, return_exceptions=True)
             ownership.close()
 
     app = FastAPI(
@@ -116,6 +138,10 @@ def create_app(
 
     @app.get("/healthz")
     async def health() -> dict[str, Any]:
+        if app.state.retention_task.done():
+            raise HTTPException(503, "Evidence retention worker unavailable")
+        if await store.has_reconciliation_errors():
+            raise HTTPException(503, "Unresolved prior PASS publication or withdrawal")
         if app.state.manager and not app.state.manager.healthy():
             raise HTTPException(
                 503, "Review worker unavailable; inspect service logs and audit storage"
@@ -125,12 +151,32 @@ def create_app(
             "phase": 1,
             "github_configured": bool(app.state.github),
             "sandbox": config.execution_backend if sandbox is None else "injected",
+            "reconcile_degraded": False,
+        }
+
+    def authorize_repository(request: Request, repository: str, *, missing: bool = False) -> None:
+        scope = request.state.repository_scope
+        if repository not in config.allowed_repositories or (scope is not None and scope != repository):
+            raise HTTPException(404 if missing else 403, "Run not found" if missing else "Repository is not allowlisted")
+
+    def public_row(row: dict[str, Any]) -> dict[str, Any]:
+        # Clients need only a decision and publication marker, not source/model transcripts.
+        if config.audit_export:
+            return row
+        import json
+        return {
+            **{name: row[name] for name in (
+                "id", "repository", "pr_number", "head_sha", "base_sha", "status",
+                "created", "updated", "attempts", "error",
+            )},
+            "result": json.dumps({"decision": ReviewDecision.model_validate_json(row["result"]).decision})
+            if row["result"] else None,
+            "publication": bool(row["publication"]),
         }
 
     @app.post("/v1/events", status_code=202)
     async def event(payload: Event, request: Request) -> dict[str, Any]:
-        if payload.repository not in config.allowed_repositories:
-            raise HTTPException(403, "Repository is not allowlisted")
+        authorize_repository(request, payload.repository)
         manager = app.state.manager
         if manager is None:
             raise HTTPException(503, "GitHub App credentials are not configured")
@@ -139,11 +185,26 @@ def create_app(
         # Serializing authoritative admission prevents reordered deliveries from cancelling a newer head.
         async with manager.lock(payload.repository, payload.pr_number):
             try:
-                head, base, fingerprint = await app.state.github.review_identity(payload.repository, payload.pr_number)
+                previous = await store.find(payload.repository, payload.pr_number, payload.head_sha)
+                try:
+                    head, base, fingerprint = await app.state.github.review_identity(payload.repository, payload.pr_number)
+                except GitHubError:
+                    if previous is not None and manager.possible_pass(previous):
+                        await manager.withdraw_run(previous)
+                    raise
                 if payload.head_sha != head:
                     raise HTTPException(409, "Event head is stale")
+                # Invalidate earlier success even if admission is subsequently
+                # rejected (e.g. queue full, old delivery replay).
+                if previous is not None and manager.possible_pass(previous) and (
+                    not manager.is_pass(previous) or
+                    (previous["base_sha"],previous["fingerprint"],previous["policy_fingerprint"])
+                    != (base,fingerprint,manager.policy_fingerprint)
+                ):
+                    await manager.withdraw_run(previous)
                 run, created, cancelled = await store.enqueue(
-                    payload, request.state.delivery, request.state.body_digest, config.max_queue, base,
+                    payload, ((request.state.repository_scope + ":") if request.state.repository_scope else "") + request.state.delivery,
+                    request.state.body_digest, config.max_queue, base,
                     fingerprint, manager.policy_fingerprint
                 )
                 # The PR lock fences publishing and guarantees 202 is returned only
@@ -170,59 +231,72 @@ def create_app(
             "run_id": run["id"],
             "status": run["status"],
             "duplicate": not created,
-            "audit_url": f"/v1/runs/{run['id']}/audit",
+            "audit_url": f"/v1/runs/{run['id']}/audit" if config.audit_export else None,
         }
 
     @app.get("/v1/runs/{run_id}")
-    async def get_run(run_id: str) -> dict[str, Any]:
+    async def get_run(run_id: str, request: Request) -> dict[str, Any]:
         row = await store.get(run_id)
         if not row:
             raise HTTPException(404, "Run not found")
-        return row
+        authorize_repository(request, row["repository"], missing=True)
+        return public_row(row)
 
     @app.get("/v1/runs/{run_id}/verify")
-    async def verify_run(run_id: str) -> dict[str, Any]:
+    async def verify_run(run_id: str, request: Request) -> dict[str, Any]:
         """Fresh, authenticated final check of the admitted generation, not an old check run."""
         row = await store.get(run_id)
         manager = app.state.manager
         if row is None:
             raise HTTPException(404, "Run not found")
+        authorize_repository(request, row["repository"], missing=True)
         if manager is None or not manager.healthy():
             raise HTTPException(503, "Review worker unavailable")
         async with manager.lock(row["repository"], row["pr_number"]):
             current = await store.find(row["repository"], row["pr_number"], row["head_sha"])
             if (
                 current is None or current["id"] != run_id or current["status"] != "completed"
-                or not current["publication"] or not current["result"]
-                or ReviewDecision.model_validate_json(current["result"]).decision != Decision.PASS
-                or current["policy_fingerprint"] != manager.policy_fingerprint
+                or not manager.is_pass(current)
             ):
                 raise HTTPException(409, "Run is not the current published PASS")
             try:
                 identity = await app.state.github.review_identity(row["repository"], row["pr_number"])
             except GitHubError:
-                raise HTTPException(409, "Cannot verify the current PR identity") from None
-            if identity != (current["head_sha"], current["base_sha"], current["fingerprint"]):
-                raise HTTPException(409, "PR context changed since review")
+                identity = None
+            if (identity != (current["head_sha"], current["base_sha"], current["fingerprint"])
+                    or current["policy_fingerprint"] != manager.policy_fingerprint):
+                # Immediately invalidate known stale same-head success if possible.
+                if identity is None or identity[0] == current["head_sha"]:
+                    try:
+                        await manager.withdraw_run(current)
+                    except GitHubError:
+                        manager.reconcile_degraded = True
+                raise HTTPException(409, "Cannot verify current PR context; submit a fresh review")
             return {"verified": True, "run_id": run_id}
 
     @app.get("/v1/runs/{run_id}/audit", response_class=PlainTextResponse)
-    async def audit(run_id: str) -> str:
-        if not await store.get(run_id):
+    async def audit(run_id: str, request: Request) -> str:
+        row = await store.get(run_id)
+        if not config.audit_export or row is None:
             raise HTTPException(404, "Run not found")
+        authorize_repository(request, row["repository"], missing=True)
+        if row.get("evidence_pruned"):
+            raise HTTPException(410, "Audit evidence expired")
         import json
 
         return "".join(json.dumps(item) + "\n" for item in await store.audit_events(run_id))
 
     @app.get("/v1/runs")
     async def find_run(
+        request: Request,
         repository: str,
         pr_number: Annotated[int, Query(gt=0)],
         head_sha: Annotated[str, Query(pattern=r"^[0-9a-f]{40}$")],
     ) -> dict[str, Any]:
+        authorize_repository(request, repository, missing=True)
         row = await store.find(repository, pr_number, head_sha)
         if not row:
             raise HTTPException(404, "Run not found")
-        return row
+        return public_row(row)
 
     return app

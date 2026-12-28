@@ -1,20 +1,27 @@
 """Configuration is trusted operator input; PR content cannot alter policy."""
 
 import base64
+import json
 import os
+import re
 import sys
 from ipaddress import ip_network
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from .models import StrictModel
 
 
 class Settings(StrictModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
     shared_secret: str = Field(min_length=32)
-    allowed_repositories: list[str] = Field(min_length=1)
+    allowed_repositories: list[str] = Field(min_length=1, max_length=100)
+    repository_secrets: dict[str, str] = Field(default_factory=dict)
+    audit_export: bool = False
+    audit_retention_days: int = Field(default=7, ge=1, le=90)
+    reconcile_seconds: int = Field(default=60, ge=10, le=3600)
     allowed_networks: list[str] = ["127.0.0.0/8", "::1/128"]
     data_dir: Path = Path("./var")
     llm_base_url: str = "http://localhost:1234/v1"
@@ -34,6 +41,7 @@ class Settings(StrictModel):
     minimum_diff_coverage: float = Field(default=80, ge=0, le=100)
     execution_backend: Literal["unavailable", "trusted_local"] = "unavailable"
     trusted_pr_authors: list[str] = []
+    trusted_local_acknowledge_unisolated: bool = False
     local_python: str = sys.executable
     local_execution_path: str = os.defpath
     local_timeout_seconds: int = Field(default=300, ge=1, le=1800)
@@ -44,7 +52,22 @@ class Settings(StrictModel):
 
     @model_validator(mode="after")
     def validate_execution(self) -> Self:
+        allowed = set(self.allowed_repositories)
+        if len(allowed) != len(self.allowed_repositories) or any(
+            not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) for repo in allowed
+        ):
+            raise ValueError("Invalid repository allowlist")
+        keys = list(self.repository_secrets.values())
+        if (
+            set(self.repository_secrets) - allowed
+            or len(keys) != len(set(keys))
+            or any(len(key) < 32 or key == self.shared_secret for key in keys)
+            or (len(allowed) > 1 and set(self.repository_secrets) != allowed)
+        ):
+            raise ValueError("Multiple repositories require distinct per-repository secrets")
         if self.execution_backend == "trusted_local":
+            if not self.trusted_local_acknowledge_unisolated:
+                raise ValueError("Trusted host execution requires explicit unisolated execution acknowledgement")
             if not self.trusted_pr_authors or any(
                 not name.strip() for name in self.trusted_pr_authors
             ):
@@ -74,6 +97,10 @@ class Settings(StrictModel):
         values: dict[str, object] = {}
         names = {
             "shared_secret": "AGENT_SHARED_SECRET",
+            "repository_secrets": "AGENT_REPOSITORY_SECRETS_JSON",
+            "audit_export": "AGENT_AUDIT_EXPORT",
+            "audit_retention_days": "AGENT_AUDIT_RETENTION_DAYS",
+            "reconcile_seconds": "AGENT_RECONCILE_SECONDS",
             "allowed_repositories": "AGENT_ALLOWED_REPOSITORIES",
             "allowed_networks": "AGENT_ALLOWED_NETWORKS",
             "data_dir": "AGENT_DATA_DIR",
@@ -93,6 +120,7 @@ class Settings(StrictModel):
             "minimum_diff_coverage": "MINIMUM_DIFF_COVERAGE",
             "execution_backend": "EXECUTION_BACKEND",
             "trusted_pr_authors": "TRUSTED_PR_AUTHORS",
+            "trusted_local_acknowledge_unisolated": "TRUSTED_LOCAL_ACKNOWLEDGE_UNISOLATED",
             "local_python": "LOCAL_PYTHON",
             "local_execution_path": "LOCAL_EXECUTION_PATH",
             "local_timeout_seconds": "LOCAL_TIMEOUT_SECONDS",
@@ -106,6 +134,7 @@ class Settings(StrictModel):
                 values[field] = (
                     [item.strip() for item in os.environ[env].split(",")]
                     if field.startswith("allowed_") or field == "trusted_pr_authors"
+                    else json.loads(os.environ[env]) if field == "repository_secrets"
                     else os.environ[env]
                 )
         # Reading the operator-owned key is startup I/O, never an async request operation.

@@ -307,20 +307,32 @@ class PostgresQueue:
             return Lease(row["id"], request, token, row["attempt_count"])
 
     def prior_review(self, item: ReviewRequest) -> tuple[str, str, str] | None:
-        """Latest completed advisory checkpoint in this exact tenant/PR/base scope."""
+        """Only the latest terminal advisory report with no unresolved findings."""
         with self._connection() as conn:
             row = conn.execute(
-                """SELECT head_sha,base_sha,result->>'discussion_fingerprint' AS fingerprint
+                """SELECT head_sha,base_sha,result,status
                    FROM saas_webhook_jobs
                    WHERE installation_id=%s AND repository_id=%s AND pr_id=%s
-                     AND base_sha=%s AND head_sha<>%s AND status='done'
-                     AND result->>'type'='advisory' AND result->>'status'='reviewed'
-                     AND result->>'discussion_fingerprint' ~ '^[0-9a-f]{64}$'
-                     AND result->>'head_sha'=head_sha AND result->>'base_sha'=base_sha
+                     AND status IN ('done','failed')
                    ORDER BY finished_at DESC NULLS LAST,id DESC LIMIT 1""",
-                (item.installation_id,item.repository_id,item.pr_id,item.base_sha,item.head_sha),
+                (item.installation_id,item.repository_id,item.pr_id),
             ).fetchone()
-            return (row["head_sha"],row["base_sha"],row["fingerprint"]) if row else None
+            if not row or row["status"] != "done" or row["head_sha"] == item.head_sha or row["base_sha"] != item.base_sha:
+                return None
+            report = row["result"] or {}
+            fingerprint = report.get("discussion_fingerprint", "")
+            reviews = report.get("reviews", {})
+            if (
+                report.get("type") == "advisory" and report.get("status") == "reviewed"
+                and report.get("head_sha") == row["head_sha"] and report.get("base_sha") == row["base_sha"]
+                and isinstance(fingerprint, str) and len(fingerprint) == 64
+                and all(char in "0123456789abcdef" for char in fingerprint)
+                and report.get("test_weakening") == []
+                and isinstance(reviews, dict) and set(reviews) == {"security", "bug"}
+                and all(isinstance(review, dict) and review.get("findings") == [] for review in reviews.values())
+            ):
+                return row["head_sha"],row["base_sha"],fingerprint
+            return None
 
     def finish(
         self,

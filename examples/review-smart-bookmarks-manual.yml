@@ -1,3 +1,5 @@
+# EXAMPLE ONLY: copy to a PRIVATE repository trusted by the operator.
+# Never enable a persistent self-hosted runner in this public OSS repository.
 name: Review smart-bookmarks
 on:
   workflow_dispatch:
@@ -40,6 +42,8 @@ jobs:
           if (parsed.scheme not in {"http", "https"} or not parsed.hostname
               or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment):
               raise SystemExit("AGENT_URL must be an HTTP(S) origin")
+          if parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+              raise SystemExit("Use HTTPS for non-loopback agent access")
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, *args):
                   return None
@@ -49,7 +53,6 @@ jobs:
           body = json.dumps(dict(repository=repo, pr_number=int(number), head_sha=sha),
                             separators=(",", ":")).encode()
           delivery = uuid.uuid4().hex
-          expected = hashlib.sha256(f"{repo}:{number}:{sha}".encode()).hexdigest()[:32]
           for attempt in range(3):
               stamp = str(int(time.time()))
               message = f"{stamp}\n{delivery}\nPOST\n{target}\n".encode() + body
@@ -60,9 +63,11 @@ jobs:
               })
               try:
                   with client.open(request, timeout=20) as response:
-                      if response.status != 202 or json.loads(response.read(16384))["run_id"] != expected:
-                          raise SystemExit("Agent did not acknowledge the expected run")
-                  print(f"Agent accepted PR #{number} at {sha} (run {expected})")
+                      accepted = json.loads(response.read(16384))
+                      run_id = accepted.get("run_id", "")
+                      if response.status != 202 or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+                          raise SystemExit("Agent did not acknowledge the run generation")
+                  print(f"Agent accepted PR #{number} at {sha} (run {run_id})")
                   break
               except urllib.error.HTTPError as error:
                   if error.code not in {429, 502, 503, 504} or attempt == 2:

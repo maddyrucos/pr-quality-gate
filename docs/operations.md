@@ -32,9 +32,9 @@ Coverage collection is unavailable in this backend. The decision engine uses its
 
 Store `.env` and the RSA PEM outside source control, readable only by the service account. Set `umask 077` before first startup and use mode 0700 on the data directory. Startup reads the key file before asynchronous request processing. Base64 key input is only an encoding, not encryption.
 
-The intended App permissions are Checks write, Pull requests write, Contents read, Issues read, and Metadata read. App creation and installation remain later integration work. Installation IDs are discovered from GitHub and installation tokens remain in memory. Never log raw request headers or HTTP bodies at a proxy/debug transport.
+The local App permissions are Checks write, Pull requests read, Contents read, Issues read/write (report comments), and Metadata read; install only on approved repositories. App creation and installation remain later integration work. Installation IDs are discovered from GitHub and installation tokens remain in memory. Never log raw request headers or HTTP bodies at a proxy/debug transport.
 
-To rotate the HMAC secret, pause event senders, stop the service, update the operator environment and all authorized senders, restart, verify health and one signed request, then resume delivery. There is one accepted secret at a time; no dual-key rotation window exists.
+To rotate the HMAC secret, pause event senders, stop the service, update the operator environment and all authorized senders, restart, verify health and one signed request, then resume delivery. Rotate each repository-scoped key independently and keep the global operator key off runners; no dual-key rotation window exists for a given key.
 
 For an App key rotation, create the replacement through the App owner's approved process, update the PEM path or base64 value, restart, verify installation-token exchange, then revoke the old key. In an incident, revoke the compromised key/token first even if processing becomes unavailable. Restart clears cached installation tokens. Preserve audit evidence securely and do not paste credentials into incident tickets.
 
@@ -42,17 +42,17 @@ For an App key rotation, create the replacement through the App owner's approved
 
 Run states are `queued`, `running`, `publishing`, `completed`, `failed`, and `cancelled`. A completed run can contain a block or human-review decision; completed describes publication, not approval. New authoritative heads supersede unfinished runs. Restart returns interrupted running/publishing work to the queue within its existing attempt budget.
 
-SQLite `agent.sqlite` is authoritative for runs, delivery identities, and ordered audit events. Per-run `<run_id>.jsonl` files are redacted mirrors written atomically after committed audit events. The HTTP audit endpoint reads SQLite, so a missing mirror does not remove canonical evidence.
+SQLite `agent.sqlite` is authoritative for runs, delivery identities, and ordered audit events. Per-run `<run_id>.jsonl` files are redacted mirrors written atomically after committed audit events. If explicitly enabled, the HTTP audit endpoint reads SQLite, so a missing mirror alone does not remove canonical evidence. Export is disabled by default.
 
 For backup, stop the service gracefully and copy the entire private data directory after shutdown, including SQLite sidecar files if present. Alternatively, use SQLite's online backup API to a protected destination; copying only the main database during live WAL writes is unsafe. Encrypt backups and restrict their access because redacted source snapshots remain sensitive.
 
 Restore into a private directory while the service is stopped, preserve ownership/modes, and start a single process. Check queue state and retrieve a known run's audit before resuming senders. Restoring an older backup can reintroduce queued work; publication reconciliation limits duplicates but an old backup is not a substitute for investigation.
 
-No automatic retention or archival policy is implemented. Set an operational storage budget and preserve delivery/run identities needed for replay protection. Do not delete database rows manually to force a rerun. Use a new PR head SHA.
+Raw terminal evidence and exact per-run .jsonl/.tmp mirrors are pruned in bounded batches by a task independent of GitHub configuration (default 7 days); minimal decisions and replay identities are retained. The sweep does not physically erase disk blocks, old WAL, backups or GitHub reports. Enforce an OS storage budget separately. Do not delete rows manually; submit a fresh signed delivery for the authoritative head after context/policy changes.
 
 ## Monitoring
 
-Monitor process liveness, authenticated API failures, disk space, queue age, failed jobs, repeated publication errors, and unexpected human-review/block rates. Alert on authentication failures, queue saturation, sustained LM Studio failure, local toolchain errors, timeouts, unexpected host processes, or failed workspace cleanup. `GET /healthz` checks liveness/configuration and returns HTTP 503 if a configured worker has stopped unexpectedly. Event intake also stops in that state. It does not probe downstream readiness.
+Monitor process liveness, authenticated API failures, disk space, queue age, failed jobs, repeated publication errors, and unexpected human-review/block rates. Alert on authentication failures, queue saturation, sustained LM Studio failure, local toolchain errors, timeouts, unexpected host processes, or failed workspace cleanup. `GET /healthz` checks liveness/configuration and returns HTTP 503 if a configured worker has stopped unexpectedly. Event intake also stops in that state. Monitor HTTP 503 with unresolved prior PASS publication/withdrawal error and stop merges until the durable uncertainty is resolved. This flag survives fair reconciliation rotation and restarts. Authorized events remain available for recovery. Health does not prove downstream readiness.
 
 Inspect the database read-only on the agent host:
 
@@ -64,7 +64,7 @@ sqlite3 -readonly ./var/agent.sqlite 'SELECT id, CAST(strftime("%s","now") AS IN
 
 Replace `./var` with the configured directory. These read-only queries are operational examples, not a metrics exporter. Uvicorn access/error logs and the canonical per-run audit supply additional context. Error categories deliberately omit arbitrary exception text that might contain credentials or source.
 
-Retrieve run state by ID or repository/PR/head, then fetch its audit with HMAC as shown in the README. Audit URLs posted to GitHub are private authenticated locations: opening one in an ordinary browser will fail authentication. Do not append credentials to a URL or make the audit public to make links convenient. Use an authorized signing client or a future authenticated operator interface.
+Retrieve run state by ID or repository/PR/head. Raw audit retrieval requires explicit export opt-in and matching repository/operator HMAC, and is unavailable after expiry. Audit URLs posted to GitHub are private authenticated locations: opening one in an ordinary browser will fail authentication. Do not append credentials to a URL or make the audit public to make links convenient. Use an authorized signing client or a future authenticated operator interface.
 
 ## Incident response and disabling processing
 
@@ -72,11 +72,11 @@ Retrieve run state by ID or repository/PR/head, then fetch its audit with HMAC a
 2. Capture the run ID, head/base SHAs, timestamps, state, redacted audit, and relevant service logs. Treat source and artifacts as sensitive.
 3. If credential exposure or unsafe trusted-local execution is suspected, isolate the agent host, revoke/rotate affected credentials, and inspect host processes, files, and outbound/API activity. Same-UID code could have reached data outside the temporary workspace; normal cleanup does not prove the host is clean.
 4. Restore the dependency, configuration, or code fix under review. Validate locally, verify endpoint authentication and audit retrieval, then resume limited traffic.
-5. Push a new PR commit when a fresh review is needed. A repeated event or PR-body correction for the same head deliberately returns the prior run.
+5. Submit current identity with a new delivery after context/policy change; exact delivery replays return the original generation, never a new review. Policy changes and known stale context both invalidate old same-head success.
 
-A service outage can leave an older completed check on an unchanged head. Stopping the service alone cannot revoke existing GitHub success conclusions. The future required workflow must fail when review is unavailable and when the decision is not pass, and repositories must enforce current-head/base protection. Manual review remains the fallback.
+A service outage can leave an older completed check on an unchanged head. Stopping the service alone cannot revoke existing GitHub success conclusions. The bounded background sweep withdraws stale same-head success if GitHub is reachable; it cannot do so during an outage. Require independent human approval and up-to-date base, verify a fresh generation before merge, and stop merging on unavailable verification. No atomic GitHub merge transaction is provided.
 
-To disable execution while retaining the API, stop the service, set `EXECUTION_BACKEND=unavailable`, and restart. Newly executed reviews will fail closed at the execution gate; previously stored decisions remain cached by head SHA. Do not mistake a neutral Check Run for a hard merge block: the eventual integration needs a separate failure-producing required status or enforced manual approval.
+To disable execution while retaining the API, stop the service, set `EXECUTION_BACKEND=unavailable`, and restart. Newly executed reviews will fail closed at the execution gate; the installed policy fingerprint changes, invalidating previously stored PASS on subsequent admission, verification and reconciliation. Do not mistake a neutral Check Run for a hard merge block: the eventual integration needs a separate failure-producing required status or enforced manual approval.
 
 ## Troubleshooting
 
@@ -100,7 +100,7 @@ To disable execution while retaining the API, stop the service, set `EXECUTION_B
 | Coverage policy blocks | Local coverage collection is unavailable; committed reports are intentionally ignored. Advisory fallback requires `COVERAGE_REQUIRED=false`. |
 | Human review after model call | Model unavailable, oversized context, malformed JSON/tool output, uncertain intent, or substantive findings. Inspect the redacted audit; verify exact model ID and schema/tool support. |
 | Failed run with no GitHub comment | Snapshot/authentication or publication failed before a safe result could be published. Inspect local audit and restore connectivity; absence of a check must never mean success. |
-| Corrected spec still gets old result | Run identity is head-based. Push a new commit; same-head body/issue edits are cached. |
+| Corrected spec still gets old result | Submit current head with a new delivery ID. Changed title/body/issue/comment/base/policy invalidates old PASS; same delivery is intentionally idempotent. |
 | Duplicate publication error | Multiple App-owned checks/comments match the run. Preserve evidence and reconcile the external state under operator review before retrying. |
 | Expected suite not discovered | Static discovery intentionally recognizes limited repository conventions. Unsupported/ambiguous layouts need review or a later explicit policy extension. |
 
