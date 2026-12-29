@@ -12,6 +12,7 @@ from typing import Literal, Self
 from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from .models import StrictModel
+from .review_profile import ReviewMode, ReviewProfile, mode_from_flags
 
 
 class Settings(StrictModel):
@@ -27,8 +28,9 @@ class Settings(StrictModel):
     llm_base_url: str = "http://localhost:1234/v1"
     llm_model: str = "Gemma-4-E4B"
     review_policy_revision: str = "1"
-    security_knowledge_enabled: bool = False
-    code_graph_enabled: bool = False
+    review_mode: ReviewMode | None = Field(default=None, frozen=True)
+    security_knowledge_enabled: bool = Field(default=False, frozen=True)
+    code_graph_enabled: bool = Field(default=False, frozen=True)
     github_app_id: str = ""
     github_private_key: str = ""
     github_api_url: str = "https://api.github.com"
@@ -67,8 +69,25 @@ class Settings(StrictModel):
             or (len(allowed) > 1 and set(self.repository_secrets) != allowed)
         ):
             raise ValueError("Multiple repositories require distinct per-repository secrets")
-        if self.code_graph_enabled and self.execution_backend != "trusted_local":
-            raise ValueError("Graph review requires trusted_local execution")
+        # Legacy flags derive a mode only when REVIEW_MODE is absent. Explicit
+        # contradictory flags are errors even when the flag is explicitly false.
+        if self.review_mode is None:
+            if "review_mode" in self.model_fields_set:
+                raise ValueError("REVIEW_MODE must be diff, cwe, graph, or hybrid")
+            mode = mode_from_flags(self.security_knowledge_enabled, self.code_graph_enabled)
+        else:
+            mode = self.review_mode
+        profile = ReviewProfile(mode)
+        for field in ("security_knowledge_enabled", "code_graph_enabled"):
+            if field in self.model_fields_set and getattr(self, field) != getattr(profile, field):
+                raise ValueError("REVIEW_MODE conflicts with legacy review flags")
+        # Canonicalize at validation; runtime assignment is forbidden. Equivalent
+        # explicit/legacy configurations produce identical policy material.
+        object.__setattr__(self, "review_mode", profile.mode)
+        object.__setattr__(self, "security_knowledge_enabled", profile.security_knowledge_enabled)
+        object.__setattr__(self, "code_graph_enabled", profile.code_graph_enabled)
+        if profile.mode != "diff" and self.execution_backend != "trusted_local":
+            raise ValueError("CWE and graph review modes require trusted_local execution")
         if self.execution_backend == "trusted_local":
             if not self.trusted_local_acknowledge_unisolated:
                 raise ValueError("Trusted host execution requires explicit unisolated execution acknowledgement")
@@ -86,6 +105,25 @@ class Settings(StrictModel):
                 if value and not Path(value).is_absolute():
                     raise ValueError("Local toolchain paths must be absolute")
         return self
+
+    @property
+    def review_profile(self) -> ReviewProfile:
+        # Validate even programmatically copied settings (model_copy bypasses
+        # validators); a mismatched profile must not enter the worker.
+        if self.review_mode is None:
+            raise ValueError("Review mode was not resolved")
+        profile = ReviewProfile(self.review_mode)
+        if (
+            self.security_knowledge_enabled is not profile.security_knowledge_enabled
+            or self.code_graph_enabled is not profile.code_graph_enabled
+            or (profile.mode != "diff" and (
+                self.execution_backend != "trusted_local"
+                or not self.trusted_local_acknowledge_unisolated
+                or not self.trusted_pr_authors
+            ))
+        ):
+            raise ValueError("Inconsistent review mode or execution backend")
+        return profile
 
     @field_validator("allowed_networks")
     @classmethod
@@ -111,6 +149,7 @@ class Settings(StrictModel):
             "llm_base_url": "LLM_BASE_URL",
             "llm_model": "LLM_MODEL",
             "review_policy_revision": "REVIEW_POLICY_REVISION",
+            "review_mode": "REVIEW_MODE",
             "security_knowledge_enabled": "SECURITY_KNOWLEDGE_ENABLED",
             "code_graph_enabled": "CODE_GRAPH_ENABLED",
             "github_app_id": "GITHUB_APP_ID",

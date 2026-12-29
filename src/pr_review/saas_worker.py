@@ -5,7 +5,7 @@ import logging
 import os
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import psycopg
@@ -15,6 +15,7 @@ from .analysis import analyze_test_diff
 from .github import GitHubError, StaleHeadError
 from .llm import LLMClient, LLMError
 from .redaction import Redactor
+from .review_profile import require_hosted_diff_environment
 from .saas_github import ScopedGitHub
 from .saas_queue import Lease, PostgresQueue, ReviewRequest
 
@@ -33,6 +34,7 @@ class WorkerSettings(BaseModel):
     allowed_installations: tuple[int, ...] = Field(min_length=1)
     llm_base_url: str
     llm_model: str = Field(min_length=1, max_length=200)
+    review_mode: Literal["diff"] = Field(default="diff", frozen=True)
     llm_api_key: SecretStr = SecretStr("")
     llm_data_transfer_approved: bool
     timeout_seconds: int = Field(default=180, ge=10, le=1800)
@@ -58,6 +60,7 @@ class WorkerSettings(BaseModel):
 
     @classmethod
     def from_env(cls) -> "WorkerSettings":
+        require_hosted_diff_environment(os.environ)
         if os.environ.get("EXECUTION_BACKEND", "unavailable") != "unavailable":
             raise ValueError("Hosted worker does not support execution backends")
         mapping = {
@@ -65,6 +68,7 @@ class WorkerSettings(BaseModel):
             "app_id": "SAAS_GITHUB_APP_ID",
             "llm_base_url": "SAAS_LLM_BASE_URL",
             "llm_model": "SAAS_LLM_MODEL",
+            "review_mode": "REVIEW_MODE",
             "llm_api_key": "SAAS_LLM_API_KEY",
             "timeout_seconds": "SAAS_WORKER_TIMEOUT_SECONDS",
             "max_attempts": "SAAS_WORKER_MAX_ATTEMPTS",
@@ -111,6 +115,9 @@ class AdvisoryWorker:
 
     async def _review(self, lease: Lease) -> dict[str, Any]:
         item = lease.request
+        llm = self.llm_factory()
+        if getattr(llm, "security_knowledge_enabled", False):
+            raise LLMError("Hosted review profile must be diff")
         github = self.github_factory(item)
         await github.revalidate()
         previous = await asyncio.to_thread(self.queue.prior_review, item)
@@ -126,7 +133,6 @@ class AdvisoryWorker:
             raise StaleHeadError("PR changed")
         # No model tools, shell, sandbox, test runner or external publication.
         weakening = await asyncio.to_thread(analyze_test_diff, context.files)
-        llm = self.llm_factory()
         fingerprint = context.discussion_fingerprint()
         model_context = context.model_review_context()
 
@@ -194,6 +200,8 @@ class AdvisoryWorker:
 
 
 async def serve(settings: WorkerSettings) -> None:
+    if settings.review_mode != "diff":
+        raise ValueError("Hosted worker supports only REVIEW_MODE=diff")
     queue = PostgresQueue(settings.database_url.get_secret_value(), 1, 1)
     await asyncio.to_thread(queue.initialize)
     key = settings.private_key.get_secret_value()

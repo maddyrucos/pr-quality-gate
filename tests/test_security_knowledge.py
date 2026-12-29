@@ -382,6 +382,10 @@ def test_operator_opt_in_and_policy_fingerprint(monkeypatch):
     monkeypatch.delenv("SECURITY_KNOWLEDGE_ENABLED", raising=False)
     before = Settings.from_env()
     assert not before.security_knowledge_enabled
+    monkeypatch.setenv("EXECUTION_BACKEND", "trusted_local")
+    monkeypatch.setenv("TRUSTED_LOCAL_ACKNOWLEDGE_UNISOLATED", "true")
+    monkeypatch.setenv("TRUSTED_PR_AUTHORS", "trusted-user")
+    before = Settings.from_env()
     monkeypatch.setenv("SECURITY_KNOWLEDGE_ENABLED", "true")
     after = Settings.from_env()
     assert after.security_knowledge_enabled

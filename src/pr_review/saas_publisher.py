@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, m
 from .github import GitHubClient, GitHubError, StaleHeadError
 from .models import ReviewResult, Weakening
 from .redaction import Redactor
+from .review_profile import require_hosted_diff_environment
 from .saas_github import ScopedGitHub
 from .saas_queue import PostgresQueue, PublicationLease, ReviewRequest
 
@@ -225,6 +226,7 @@ class PublisherSettings(BaseModel):
 
     @classmethod
     def from_env(cls) -> "PublisherSettings":
+        require_hosted_diff_environment(os.environ)
         if os.environ.get("EXECUTION_BACKEND", "unavailable") != "unavailable":
             raise ValueError("Hosted publisher does not support execution backends")
         mapping = {

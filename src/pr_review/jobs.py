@@ -15,6 +15,7 @@ from .config import Settings
 from .github import GitHubClient, GitHubError, StaleHeadError
 from .llm import LLMClient
 from .models import Decision, GateResult, ReviewDecision
+from .review_profile import ReviewProfile
 from .sandbox import Sandbox
 from .store import Store
 
@@ -30,6 +31,7 @@ class JobManager:
     ) -> None:
         self.store, self.github, self.sandbox = store, github, sandbox
         self.llm_factory, self.settings = llm_factory, settings
+        self._review_profile = settings.review_profile
         self.active: dict[str, asyncio.Task[None]] = {}
         self.locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.execution_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -47,13 +49,17 @@ class JobManager:
         for path in sorted(Path(__file__).parent.glob("*.py")):
             digest.update(path.name.encode())
             digest.update(path.read_bytes())
-        if settings.code_graph_enabled:
+        if self.review_profile.code_graph_enabled:
             try:
                 for package in ("tree-sitter", "tree-sitter-python"):
                     digest.update(f"{package}={version(package)}".encode())
             except PackageNotFoundError as error:
                 raise ValueError("Install graph extra before enabling graph review") from error
         self.policy_fingerprint = digest.hexdigest()
+
+    @property
+    def review_profile(self) -> ReviewProfile:
+        return self._review_profile
 
     def lock(self, repository: str, number: int) -> asyncio.Lock:
         return self.locks[f"{repository}:{number}"]
@@ -219,6 +225,13 @@ class JobManager:
                 if current is None or current["status"] == "cancelled":
                     return
                 await self.store.audit(run_id, "started", {"attempt": run["attempts"]})
+                admitted_policy = run.get("policy_fingerprint")
+                # An unversioned legacy result must never be republished as a
+                # result of this profile. Resume only unreviewed baseline jobs.
+                # Any enhanced mode needs an explicitly admitted generation.
+                if (admitted_policy is None and (run.get("result") or self.review_profile.mode != "diff")
+                        or admitted_policy is not None and admitted_policy != self.policy_fingerprint):
+                    raise StaleHeadError("Review policy changed since admission")
                 checkpoint = await self.store.previous_pass(
                     run["repository"], run["pr_number"], run["head_sha"]
                 )
@@ -241,6 +254,9 @@ class JobManager:
                     raise StaleHeadError("Base changed since the stored review")
                 await self.store.update(run_id, base_sha=context.base_sha, fingerprint=fingerprint,
                                         policy_fingerprint=self.policy_fingerprint)
+                await self.store.audit(run_id, "review_profile", {
+                    "mode": self.review_profile.mode, "policy_fingerprint": self.policy_fingerprint,
+                })
                 await self.store.audit(run_id, "snapshot", context.model_dump())
                 if run["result"]:
                     decision = ReviewDecision.model_validate_json(run["result"])
@@ -254,7 +270,7 @@ class JobManager:
                         self.sandbox,
                         self.llm_factory(),
                         audit,
-                        code_graph_enabled=self.settings.code_graph_enabled,
+                        review_profile=self.review_profile,
                         coverage_required=self.settings.coverage_required,
                         minimum_diff_coverage=self.settings.minimum_diff_coverage,
                     )
@@ -284,7 +300,7 @@ class JobManager:
                     await self.store.complete_publication(run_id, publication)
                     self.reconcile_degraded = await self.store.has_reconciliation_errors()
         except StaleHeadError:
-            await self.store.audit(run_id, "cancelled", {"reason": "Authoritative head changed"})
+            await self.store.audit(run_id, "cancelled", {"reason": "Authoritative context or review policy changed"})
             await self.store.update(run_id, status="cancelled")
             await self.cancel(run_id)
         except asyncio.CancelledError:

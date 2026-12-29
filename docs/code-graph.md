@@ -4,10 +4,10 @@ A diff may modify a function while unchanged callers contain the consequences. E
 
 ```sh
 uv sync --locked --extra graph
-export CODE_GRAPH_ENABLED=true
+export REVIEW_MODE=graph  # or hybrid to include CWE cards
 ```
 
-This feature is off by default, requires `EXECUTION_BACKEND=trusted_local` and all existing trusted-local controls, and is not offered in hosted advisory mode. Trusted-local is NOT a sandbox. Use only a disposable private environment and trusted contributors. The graph itself only parses Git data; it does not execute repository code. Existing gate execution policy is unchanged. Enable only if the selected local model may see unchanged Python code too; redaction is limited and cannot guarantee that all secrets are recognized.
+Remove conflicting legacy variables before setting this mode. See [review profile migration](review-mode.md). This feature is off by default, requires `EXECUTION_BACKEND=trusted_local` and all existing trusted-local controls, and is not offered in hosted advisory mode. Trusted-local is NOT a sandbox. Use only a disposable private environment and trusted contributors. The graph itself only parses Git data; it does not execute repository code. Existing gate execution policy is unchanged. Enable only if the selected local model may see unchanged Python code too; redaction is limited and cannot guarantee that all secrets are recognized.
 
 The immutable preimage and head snapshots are verified with the existing Git tree/blob and current PR identity checks. Indexes are in-memory and rebuilt each run, so there is no stale disk cache; incremental indexing/persistent SQLite is future work. Python definitions and call sites are indexed by Tree-sitter. Agent reviewers may call `find_symbol` (exact name), `get_callers`, `get_callees`, `read_symbol` (revision-specific IDs). The graph uses candidate name matches, ranks same-file/absolute module-level import hints, handles basic `from ... import ... as ...` aliases, and explicitly reports unresolved calls. No complete scope/type analysis, no guaranteed runtime call graph, no indirect dynamic dispatch or framework route resolution. Unchanged paths can inform evidence but the final finding anchor must remain in a changed file.
 
