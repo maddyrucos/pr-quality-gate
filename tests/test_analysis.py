@@ -1,6 +1,9 @@
+import difflib
+
 import pytest
 
 from pr_review.analysis import (
+    _changes,
     analyze_test_diff,
     classify_change,
     compute_diff_coverage,
@@ -118,6 +121,26 @@ def test_weakening_patterns(path, old, new, kind):
     assert kind in {item.kind for item in findings}
     assert all(item.id.startswith("TW-") for item in findings)
 
+
+
+def test_header_like_hunk_lines_advance_both_counters():
+    # These are valid unified diff records, including source beginning with --/++.
+    path = "feature.test.ts"
+    before = "function test_case() {\n-- iterator;\nassert.equal(value, 1);\n}\n"
+    after = "function test_case() {\n++ iterator;\ntest.skip('case');\n}\n"
+    patch = "".join(difflib.unified_diff(
+        before.splitlines(keepends=True), after.splitlines(keepends=True),
+        fromfile=f"a/{path}", tofile=f"b/{path}",
+    ))
+    assert "--- iterator;" in patch and "+++ iterator;" in patch
+    file = changed(path, before, after, patch=patch)
+    removed, added = _changes(file)
+    assert removed == [(2, "-- iterator;"), (3, "assert.equal(value, 1);")]
+    assert added == [(2, "++ iterator;"), (3, "test.skip('case');")]
+    findings = {finding.kind: finding for finding in analyze_test_diff([file])}
+    assert findings["removed_assertion"].line == 3
+    assert findings["skipped_or_focused_test"].line == 3
+    assert _changes(changed(path, before, after)) == (removed, added)
 
 def test_deleted_ignored_test_is_still_inspected():
     file = changed(

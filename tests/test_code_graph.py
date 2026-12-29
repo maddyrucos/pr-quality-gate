@@ -91,12 +91,18 @@ async def test_llm_tool_round_trip_returns_verified_graph_evidence(tmp_path):
     ]
     content = "\n".join(credentials)
     assert 'quoted"credential' in content
+    boundary_secret = "EXACT_CONFIG_CREDENTIAL_0123456789ABCDEF-END"
+    prefix = "def helper():\n    return '''" + content + "\n"
+    padding = "x" * (2980 - len(prefix.encode()))
+    credentials.append(boundary_secret)
+    full_source = prefix + padding + boundary_secret + "z" * 100 + "'''\n"
+    assert 2980 == len(full_source.split(boundary_secret)[0].encode())
     base = snapshot("a", **{"app.py": "def run(): pass"})
     head = snapshot(
         "b",
         **{
             "app.py": "def run():\n    helper()\n",
-            "lib.py": "def helper():\n    return '''" + content + "'''\n",
+            "lib.py": full_source,
         },
     )
     navigation = GraphNavigation(base, head)
@@ -123,6 +129,7 @@ async def test_llm_tool_round_trip_returns_verified_graph_evidence(tmp_path):
                 evidence = json.loads(message["content"])
                 source = evidence.get("source", "")
                 assert all(secret not in source for secret in credentials)
+                assert "EXACT_CONFIG_CREDE" not in source
                 if source:
                     assert source.count("[REDACTED]") == len(credentials)
         if n <= 2:
@@ -196,6 +203,7 @@ async def test_llm_tool_round_trip_returns_verified_graph_evidence(tmp_path):
                 if message["role"] == "tool":
                     source = json.loads(message["content"]).get("source", "")
                     assert all(secret not in source for secret in credentials)
+                    assert "EXACT_CONFIG_CREDE" not in source
         # Exercise the actual persistent audit sink too, not only in-memory history.
         store = Store(tmp_path, Redactor(credentials))
         await store.initialize()
@@ -216,6 +224,7 @@ async def test_llm_tool_round_trip_returns_verified_graph_evidence(tmp_path):
                 if message["role"] == "tool":
                     source = json.loads(message["content"]).get("source", "")
                     assert all(secret not in source for secret in credentials)
+                    assert "EXACT_CONFIG_CREDE" not in source
 
 
 def test_absolute_import_alias_prioritizes_target_not_exact_resolution():
@@ -285,3 +294,187 @@ def test_redaction_expansion_keeps_bound():
     assert result["truncated"]
     assert result["source"].startswith("[REDACTED]")
     assert len(json.dumps(result).encode()) <= MAX_TOOL_BYTES
+
+
+def test_full_symbol_scrub_precedes_unicode_json_and_fragment_bounds():
+    import json
+
+    from pr_review.code_graph import MAX_FRAGMENT, MAX_TOOL_BYTES
+    from pr_review.redaction import Redactor
+
+    secret = "EXACT_CONFIG_CREDENTIAL_0123456789ABCDEF-END"
+    # This fixture crossed the original 8KB serialized cap in the middle of
+    # the configured secret. Ensure any returned prefix comes from scrubbed text.
+    for padding in (1200, 1250, 1300, 1350):
+        source = "def target():\n    return '''" + "Ж" * padding + secret + "Ж" * 200 + "'''"
+        snap = snapshot("a", **{"source.py": source})
+        nav = GraphNavigation(snap, snap)
+        symbol = nav.call("find_symbol", {"revision": "head", "value": "target"})["matches"][0]
+        result = nav.call(
+            "read_symbol", {"revision": "head", "value": symbol["id"]}, redactor=Redactor([secret])
+        )
+        assert "EXACT_CONFIG_CREDE" not in result["source"]
+        assert secret not in result["source"]
+        assert len(result["source"].encode()) <= MAX_FRAGMENT
+        assert len(json.dumps(result).encode()) <= MAX_TOOL_BYTES
+        assert result["truncated"]
+
+
+async def test_combined_graph_cwe_envelopes_drop_cards_and_preserve_final(monkeypatch):
+    import json
+
+    import httpx
+
+    import pr_review.llm as llm_module
+    from pr_review import security_knowledge as kb
+    from pr_review.llm import LLMClient
+    from pr_review.models import ChangedFile, PRContext
+    from pr_review.redaction import Redactor
+
+    source = "cursor.execute(sql, bound_values)\nrequire_auth()\ntarget_url = safe_destination\n"
+    snap = snapshot("a", **{"source.py": "def target():\n    pass\n"})
+    navigation = GraphNavigation(snap, snap)
+    ctx = PRContext(
+        repository="owner/repo",
+        pr_number=1,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        merge_base_sha="a" * 40,
+        title="Update",
+        body="Spec: " + "x" * 181000,
+        files=[ChangedFile(path="app.py", status="added", after=source)],
+    )
+    assert len(kb.select(ctx).cards) >= 1
+    seen = []
+
+    def handler(request):
+        payload = json.loads(request.content)
+        seen.append(payload)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": '{"findings":[],"summary":"Inspected"}',
+                        },
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(
+        base_url="http://localhost/v1/", transport=httpx.MockTransport(handler)
+    ) as http:
+        base = LLMClient(http, "test-model", Redactor())
+        await base.review("security", ctx, graph=navigation)
+        assert len(seen) == 2
+        budget = max(len(json.dumps(p).encode()) for p in seen)
+        monkeypatch.setattr(llm_module, "MAX_CONTEXT_BYTES", budget)
+        seen.clear()
+        enabled = LLMClient(http, "test-model", Redactor(), security_knowledge_enabled=True)
+        result = await enabled.review("security", ctx, graph=navigation)
+        assert result.summary == "Inspected" and len(seen) == 2
+        assert all(len(json.dumps(p).encode()) <= budget for p in seen)
+        assert all(
+            json.loads(p["messages"][1]["content"])["untrusted_pr"] == ctx.model_dump()
+            for p in seen
+        )
+        assert enabled.history[0]["security_knowledge"]["routed_cwe_ids"]
+        assert enabled.history[0]["security_knowledge"]["included_cwe_ids"] == []
+        assert "response_format" in seen[-1] and "tools" not in seen[-1]
+
+
+async def test_graph_history_budget_omits_unsent_pair_and_still_structured(monkeypatch):
+    import json
+
+    import httpx
+
+    import pr_review.llm as llm_module
+    from pr_review.llm import LLMClient
+    from pr_review.models import ChangedFile, PRContext
+    from pr_review.redaction import Redactor
+
+    snap = snapshot("a", **{"source.py": "def target():\n    return 'x'\n"})
+    nav = GraphNavigation(snap, snap)
+    symbol = nav.call("find_symbol", {"revision": "head", "value": "target"})["matches"][0]
+    ctx = PRContext(
+        repository="owner/repo",
+        pr_number=1,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        merge_base_sha="a" * 40,
+        title="Update",
+        body="Spec: " + "x" * 181000,
+        files=[ChangedFile(path="app.py", status="added", after="def run(): pass")],
+    )
+    seen = []
+    probe = True
+
+    def handler(request):
+        payload = json.loads(request.content)
+        seen.append(payload)
+        if "tools" in payload and not probe:
+            args = {"revision": "head", "value": symbol["id"]}
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": "r" * 7000,
+                                "tool_calls": [
+                                    {
+                                        "id": "call-1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_symbol",
+                                            "arguments": json.dumps(args),
+                                        },
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": '{"findings":[],"summary":"Inspected"}',
+                        },
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(
+        base_url="http://localhost/v1/", transport=httpx.MockTransport(handler)
+    ) as http:
+        base = LLMClient(http, "test-model", Redactor())
+        await base.review("bug", ctx, graph=nav)
+        monkeypatch.setattr(
+            llm_module, "MAX_CONTEXT_BYTES", max(len(json.dumps(p).encode()) for p in seen)
+        )
+        seen.clear()
+        probe = False
+        enabled = LLMClient(http, "test-model", Redactor())
+        result = await enabled.review("bug", ctx, graph=nav)
+        assert result.summary == "Inspected"
+        assert len(seen) == 2 and "response_format" in seen[-1]
+        assert not any(m.get("tool_call_id") for m in seen[-1]["messages"])
+        assert "budget_limited" in seen[-1]["messages"][-1]["content"]
+        assert enabled.history[-1]["graph_navigation"] == {
+            "status": "budget_limited",
+            "accepted_actions": 0,
+        }
+        assert json.loads(seen[-1]["messages"][1]["content"])["untrusted_pr"] == ctx.model_dump()

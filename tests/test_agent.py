@@ -568,3 +568,78 @@ async def test_enabled_graph_unavailable_requires_human():
     result = await run(agent)
     assert result.decision == Decision.HUMAN
     assert not llm.started
+
+
+async def test_real_model_boundary_scrubs_structured_review_and_coordinator_evidence(tmp_path):
+    import httpx
+
+    from pr_review.llm import LLMClient
+    from pr_review.models import Event
+    from pr_review.redaction import Redactor
+    from pr_review.store import Store
+
+    credentials = ["секрет-ключ", 'quoted"credential', "back\\slash", "multi-line\ncredential"]
+    ctx = context()
+    # Synthetic PR payload: credentials in unchanged-form text plus an actual
+    # multiline source value; no real user secrets or project execution.
+    ctx.files[0].after += "\n".join(credentials) + "\n"
+    redactor = Redactor(credentials)
+    requests = []
+    calls = 0
+
+    def handler(request):
+        nonlocal calls
+        payload = json.loads(request.content)
+        requests.append(payload)
+        for msg in payload["messages"]:
+            if msg["role"] in {"user", "tool"}:
+                evidence = json.loads(msg["content"])
+                text = json.dumps(evidence, ensure_ascii=False)
+                assert all(secret not in text for secret in credentials)
+                if msg["role"] == "user":
+                    source = evidence.get("untrusted_pr", evidence.get("context"))["files"][0]["after"]
+                    assert source.count("[REDACTED]") == len(credentials)
+                else:
+                    assert evidence["content"].count("[REDACTED]") == len(credentials)
+        schema = payload.get("response_format", {}).get("json_schema", {}).get("schema", {})
+        if schema:
+            if "appropriate" in schema.get("properties", {}):
+                data = {"appropriate": True, "uncertain": False, "reason": "Evidence"}
+            else:
+                data = {"findings": [], "summary": "Inspected"}
+            return httpx.Response(200, json={"choices":[{"finish_reason":"stop",
+                "message":{"role":"assistant","content":json.dumps(data)}}]})
+        calls += 1
+        tool = tool_message("read_file", {"path":"src/widget.py","revision":"head"}) if calls == 1 else tool_message()
+        return httpx.Response(200,json={"choices":[{"finish_reason":"tool_calls","message":tool}]})
+
+    store = Store(tmp_path, redactor)
+    await store.initialize()
+    row, _, _ = await store.enqueue(
+        Event(repository=ctx.repository, pr_number=ctx.pr_number, head_sha=ctx.head_sha),
+        "privacy-test", "digest", 10,
+    )
+    async def audit(kind, data):
+        await store.audit(row["id"], kind, data)
+
+    async with httpx.AsyncClient(base_url="http://localhost/v1/",
+                                 transport=httpx.MockTransport(handler)) as http:
+        llm = LLMClient(http, "test-model", redactor)
+        agent = ReviewAgent(ctx, FakeSandbox([]), llm, audit)
+        result = await run(agent)
+    assert result.decision == Decision.PASS and calls == 2 and len(requests) == 5
+    persisted = await store.audit_events(row["id"])
+    mirror = [json.loads(line) for line in (tmp_path / f"{row['id']}.jsonl").read_text().splitlines()]
+    assert mirror == persisted
+    for event in persisted:
+        if event["kind"] == "llm_transcript":
+            for entry in event["data"]:
+                for msg in entry["request"]["messages"]:
+                    if msg["role"] in {"user", "tool"}:
+                        evidence = json.loads(msg["content"])
+                        if msg["role"] == "user":
+                            source = evidence.get("untrusted_pr", evidence.get("context"))["files"][0]["after"]
+                        else:
+                            source = evidence["content"]
+                        assert all(secret not in source for secret in credentials)
+                        assert source.count("[REDACTED]") == len(credentials)

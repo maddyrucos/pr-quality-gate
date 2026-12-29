@@ -1,5 +1,6 @@
 """Synthetic retrieval/prompt regression fixtures; not a model-quality benchmark."""
 
+import difflib
 import json
 
 import httpx
@@ -138,6 +139,48 @@ def test_removed_guard_and_rename_old_path():
     rename = ChangedFile(path="src/handler.py", previous_path="authorization.py", status="renamed")
     assert 862 in ids(context(rename))
 
+
+
+@pytest.mark.parametrize(
+    ("path", "before", "after", "header_like", "cwe"),
+    [
+        ("src/feature.sql", "-- obsolete note\n", "SELECT name FROM accounts;\n", "--- ", 89),
+        (
+            "src/feature.cpp",
+            "void change() {\n}\n",
+            "void change() {\n++ iterator;\nmemcpy(dst, src, validated_size);\n}\n",
+            "+++ ",
+            787,
+        ),
+    ],
+)
+def test_header_like_hunk_lines_do_not_suppress_following_cues(path, before, after, header_like, cwe):
+    patch = "".join(difflib.unified_diff(
+        before.splitlines(keepends=True), after.splitlines(keepends=True),
+        fromfile=f"a/{path}", tofile=f"b/{path}",
+    ))
+    assert any(line.startswith(header_like) for line in patch.splitlines()[3:])
+    assert cwe in ids(context(changed(after, path, old=before, patch=patch)))
+
+
+def test_clipped_tail_retains_header_like_hunk_lines_and_cue(monkeypatch):
+    path = "src/feature.cpp"
+    before = "void run() {\n}\n"
+    after = "void run() {\n" + "    value += 1;\n" * 100 + "++ iterator;\nmemcpy(dst, src, n);\n}\n"
+    patch = "".join(difflib.unified_diff(
+        before.splitlines(keepends=True), after.splitlines(keepends=True),
+        fromfile=f"a/{path}", tofile=f"b/{path}",
+    ))
+    monkeypatch.setattr(kb, "MAX_FILE_CHARS", 160)
+    selected = kb.select(context(changed(after, path, old=before, patch=patch)))
+    assert selected.scan_limited
+    assert 787 in [card.cwe for card in selected.cards]
+
+
+def test_real_file_headers_do_not_supply_cues():
+    # Deliberately irrelevant paths in the patch headers must not become code cues.
+    patch = "--- a/cursor.execute\n+++ b/cursor.execute\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+    assert not ids(context(changed("x = 2\n", "src/feature.py", old="x = 1\n", patch=patch)))
 
 def test_only_scope_diff_not_metadata_or_excluded_docs_comments_and_other_context():
     ctx = context(

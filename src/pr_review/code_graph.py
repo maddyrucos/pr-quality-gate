@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from .execution_models import RepositorySnapshot
+from .redaction import Redactor
 
 MAX_SOURCE = 128_000
 MAX_TOTAL = 4_000_000
@@ -281,10 +282,10 @@ class Graph:
         result["symbol"] = symbol.evidence()
         if tool == "read_symbol":
             fragment = self.sources[symbol.path][symbol.start_byte : symbol.end_byte]
-            result.update(
-                source=fragment[:MAX_FRAGMENT].decode("utf-8", errors="ignore"),
-                truncated=len(fragment) > MAX_FRAGMENT,
-            )
+            # Source files were already bounded before indexing. Keep the entire
+            # symbol in memory until structured redaction; a prefix could split
+            # a configured credential and evade exact replacement.
+            result.update(source=fragment.decode("utf-8"), truncated=False)
         elif tool == "get_callers":
             calls = self.references.get(symbol.name, [])
             result.update(
@@ -361,7 +362,9 @@ class GraphNavigation:
             )
         ]
 
-    def call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def call(
+        self, tool: str, arguments: dict[str, Any], *, redactor: Redactor | None = None
+    ) -> dict[str, Any]:
         revision, value = arguments.get("revision"), arguments.get("value")
         if (
             set(arguments) != {"revision", "value"}
@@ -371,4 +374,13 @@ class GraphNavigation:
             or not 1 <= len(value) <= 256
         ):
             raise GraphError("Invalid graph arguments")
-        return bound_observation(self.graphs[revision].lookup(tool, value))
+        # Scrub complete bounded symbol/metadata before either fragment or
+        # serialized-byte caps. Never expose a raw, partially matched secret.
+        observation = (redactor or Redactor()).value(self.graphs[revision].lookup(tool, value))
+        source = observation.get("source")
+        if isinstance(source, str):
+            encoded = source.encode()
+            if len(encoded) > MAX_FRAGMENT:
+                observation["source"] = encoded[:MAX_FRAGMENT].decode("utf-8", errors="ignore")
+                observation["truncated"] = True
+        return bound_observation(observation)
