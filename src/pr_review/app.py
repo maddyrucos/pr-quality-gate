@@ -89,7 +89,12 @@ def create_app(
                     gh = await asyncio.to_thread(
                         GitHubClient, config.github_app_id, config.github_private_key, gh_http
                     )
-                factory = llm_factory or (lambda: LLMClient(lm_http, config.llm_model, redactor))
+                factory = llm_factory or (
+                    lambda: LLMClient(
+                        lm_http, config.llm_model, redactor,
+                        security_knowledge_enabled=config.security_knowledge_enabled,
+                    )
+                )
                 execution: Sandbox = sandbox or UnavailableSandbox()
                 if sandbox is None and gh and config.execution_backend == "trusted_local":
                     execution = TrustedLocalExecution(

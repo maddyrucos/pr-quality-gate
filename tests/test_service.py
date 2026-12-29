@@ -1115,3 +1115,14 @@ async def test_original_schema_rebuild_keeps_foreign_key_evidence(tmp_path):
     assert await store.audit_events(row["id"]) == [{"kind":"synthetic"}]
     assert (await store.enqueue(event(),"legacy-delivery","digest",10))[0]["id"] == row["id"]
     assert not await store._call(lambda db: db.execute("PRAGMA foreign_key_check").fetchall())
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_default_local_llm_factory_receives_security_knowledge_opt_in(tmp_path, enabled):
+    # Construct the real service factory; no outbound model/GitHub calls or code execution.
+    config = Settings(shared_secret=SECRET, allowed_repositories=["org/repo"],
+                      data_dir=tmp_path, security_knowledge_enabled=enabled)
+    app = create_app(config, github=FakeGitHub(), sandbox=FakeSandbox())
+    async with app.router.lifespan_context(app):
+        model = app.state.manager.llm_factory()
+        assert model.security_knowledge_enabled is enabled
