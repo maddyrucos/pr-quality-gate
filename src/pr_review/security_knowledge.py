@@ -549,19 +549,24 @@ def _sample(text: str, limit: int) -> str:
 
 def _code_sample(file: ChangedFile, limit: int) -> tuple[str, bool]:
     if file.patch:
-        # GitHub adapter builds unified diff from pinned texts. Only changed lines,
-        # including removed guards; when clipped the tail can start mid-hunk.
-        text = _sample(file.patch, limit)
+        # GitHub adapter builds a single-file unified diff from pinned texts.
+        # File headers occur before the first hunk only; after it, `--- ` and
+        # `+++ ` can be legitimate removed/added source lines. Sample the two
+        # ends independently so a clipped tail may start inside a hunk.
         limited = len(file.patch) > limit
-        in_hunk = False
+        head = limit // 2
+        samples = (
+            [(file.patch[:head], False), (file.patch[-(limit - head - 1) :], True)]
+            if limited and limit >= 3
+            else [(file.patch[:limit], False)]
+        )
         lines = []
-        for line in text.splitlines():
-            if line.startswith("@@ "):
-                in_hunk = True
-            elif line.startswith(("+++ ", "--- ")):
-                in_hunk = False
-            elif (limited or in_hunk) and line.startswith(("+", "-")):
-                lines.append(line[1:])
+        for text, in_hunk in samples:
+            for line in text.splitlines():
+                if line.startswith("@@ "):
+                    in_hunk = True
+                elif in_hunk and line.startswith(("+", "-")):
+                    lines.append(line[1:])
     else:
         # No quadratic diff derivation: bounded before/after fallback.
         half = limit // 2

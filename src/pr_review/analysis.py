@@ -185,11 +185,16 @@ def _changes(file: ChangedFile) -> tuple[list[tuple[int, str]], list[tuple[int, 
         difflib.unified_diff(file.before.splitlines(), file.after.splitlines(), lineterm="")
     )
     old_line = new_line = 0
+    in_hunk = False
     for line in patch.splitlines():
         hunk = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
         if hunk:
             old_line, new_line = map(int, hunk.groups())
-        elif line.startswith(("---", "+++", "\\")):
+            in_hunk = True
+        # Patch is a single-file unified diff from pinned texts. Before its
+        # first hunk the ---/+++ file headers are metadata; within a hunk the
+        # same prefixes are valid changed content and must advance counters.
+        elif not in_hunk or line.startswith("\\"):
             continue
         elif line.startswith("-"):
             removed.append((max(old_line, 1), line[1:]))
