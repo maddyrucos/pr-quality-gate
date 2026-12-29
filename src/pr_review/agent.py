@@ -13,6 +13,7 @@ from typing import Any, Literal
 from pydantic import Field, ValidationError
 
 from . import analysis, gates
+from .code_graph import GraphError, GraphNavigation
 from .llm import LLMClient, LLMError
 from .models import (
     CheckResult,
@@ -101,9 +102,12 @@ class ReviewAgent:
         audit: Audit,
         *,
         coverage_required: bool = False,
+        code_graph_enabled: bool = False,
         minimum_diff_coverage: float = 80,
     ) -> None:
         self.context, self.sandbox, self.llm, self.audit = context, sandbox, llm, audit
+        self.code_graph_enabled = code_graph_enabled
+        self.graph_navigation: GraphNavigation | None = None
         self.review_context = context.model_review_context()
         self.coverage_required, self.minimum_diff_coverage = (
             coverage_required,
@@ -272,7 +276,12 @@ class ReviewAgent:
         if not self.finalizable:
             raise ToolError("Subagents require all gates 0–5 to pass")
         if kind not in self.reviewers:
-            self.reviewers[kind] = await self.llm.review(kind, self.review_context)
+            if self.graph_navigation is not None:
+                self.reviewers[kind] = await self.llm.review(
+                    kind, self.review_context, graph=self.graph_navigation
+                )
+            else:
+                self.reviewers[kind] = await self.llm.review(kind, self.review_context)
         return self.reviewers[kind].model_dump()
 
     async def _security(self) -> dict[str, Any]:
@@ -410,6 +419,16 @@ class ReviewAgent:
         )
         if gates.aggregate(self.ledger) != Decision.PASS:
             return self.decision()
+        if self.code_graph_enabled:
+            navigation = getattr(self.sandbox, "graph_navigation", None)
+            if navigation is None:
+                raise ToolError("Graph navigation is unavailable on this execution backend")
+            try:
+                self.graph_navigation = await navigation(self.context)
+            except GraphError as error:
+                raise ToolError(str(error)) from error
+            assert self.graph_navigation is not None
+            await self.audit("graph_index", self.graph_navigation.status())
         self.finalizable = True
 
         # Both tasks are joined on error or cancellation before audit finalization.

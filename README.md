@@ -283,3 +283,7 @@ private self-hosted dispatch sample lives under examples and must not be enabled
 ## Optional security knowledge cards
 
 For trusted private local review only, set `SECURITY_KNOWLEDGE_ENABLED=true` to experiment with bounded context selection from the pinned MITRE CWE Top 25:2026, grouped by security concepts and cross-referenced to OWASP Top 10:2025. The security reviewer receives up to five relevant operator-owned defensive reference cards based on the pinned diff; the normal review and evidence limits remain unchanged. Disabled by default; no extra model calls, no hosted change, no proof of improved model accuracy. See [research, architecture, tradeoffs and evaluation plan](docs/security-knowledge.md) ([RU](docs/security-knowledge.ru.md)).
+
+### Experimental graph-assisted review
+
+Optional local Python code navigation uses immutable Git snapshots and bounded Tree-sitter tools. Disabled by default; see [configuration and limitations](docs/code-graph.md).

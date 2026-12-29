@@ -536,3 +536,35 @@ async def test_incremental_model_tools_scope_and_comments():
     assert (await agent._diff())["base_diff"] == "delta"
     with pytest.raises(ToolError, match="outside"):
         await agent._read("tests/test_widget.py", "head")
+
+
+async def test_graph_opt_in_is_passed_to_both_reviewers_after_gates():
+    agent, sandbox, llm, records, events = build()
+    agent.code_graph_enabled = True
+    graph = type("Graph", (), {"status": lambda self: {"head": {"sha": "b" * 40}}})()
+    views = []
+    original = llm.review
+
+    async def navigation(ctx):
+        assert ctx.head_sha == agent.context.head_sha
+        assert "coverage" in events
+        return graph
+
+    async def review(kind, ctx, *, graph):
+        views.append((kind, graph))
+        return await original(kind, ctx)
+
+    sandbox.graph_navigation = navigation
+    llm.review = review
+    result = await run(agent)
+    assert result.decision == Decision.PASS
+    assert {kind for kind, view in views if view is graph} == {"security", "bug"}
+    assert ("graph_index", graph.status()) in records
+
+
+async def test_enabled_graph_unavailable_requires_human():
+    agent, _, llm, _, _ = build()
+    agent.code_graph_enabled = True
+    result = await run(agent)
+    assert result.decision == Decision.HUMAN
+    assert not llm.started

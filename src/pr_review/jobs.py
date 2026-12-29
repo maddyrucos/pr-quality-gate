@@ -6,6 +6,7 @@ import logging
 import time
 from collections import defaultdict
 from collections.abc import Callable
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +47,12 @@ class JobManager:
         for path in sorted(Path(__file__).parent.glob("*.py")):
             digest.update(path.name.encode())
             digest.update(path.read_bytes())
+        if settings.code_graph_enabled:
+            try:
+                for package in ("tree-sitter", "tree-sitter-python"):
+                    digest.update(f"{package}={version(package)}".encode())
+            except PackageNotFoundError as error:
+                raise ValueError("Install graph extra before enabling graph review") from error
         self.policy_fingerprint = digest.hexdigest()
 
     def lock(self, repository: str, number: int) -> asyncio.Lock:
@@ -247,6 +254,7 @@ class JobManager:
                         self.sandbox,
                         self.llm_factory(),
                         audit,
+                        code_graph_enabled=self.settings.code_graph_enabled,
                         coverage_required=self.settings.coverage_required,
                         minimum_diff_coverage=self.settings.minimum_diff_coverage,
                     )
