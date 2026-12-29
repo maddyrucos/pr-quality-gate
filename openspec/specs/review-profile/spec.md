@@ -1,0 +1,8 @@
+# Trusted review-evidence profile
+
+- The trusted operator SHALL select a worker-wide immutable mode: `diff` (default), `cwe`, `graph`, or `hybrid`. PR payloads, comments, workflows and repository configuration MUST NOT set profile.
+- If the mode is absent, derive it from explicitly provided legacy boolean flags (unset means false). If mode is specified, each supplied legacy flag MUST agree with the mode; invalid values and contradictions MUST fail startup.
+- Enabled CWE and graph profiles MUST require validated trusted-local execution. Graph/hybrid MUST require existing parser dependencies. Hosted ingress, worker and publisher MUST reject enhanced mode and enabled legacy flags; hosted review stays diff-only, with unchanged tenant/cache scope.
+- The effective profile SHALL be canonicalized and immutable for worker-bound review. Equivalent legacy/explicit configurations SHALL share canonical policy material; different modes SHALL have distinct policy fingerprints. The model reviewer MUST match the admitted effective profile or fail closed.
+- The worker MUST verify admitted policy identity before using checkpoints, stored results or publication. A changed policy MUST NOT reuse older results; a legacy unversioned job MAY resume only if unreviewed and in baseline diff mode. Minimal detailed audit MUST record mode and policy fingerprint, not additional raw source.
+- All existing mandatory gates, decision authority, PR identities, bounds, privacy safeguards and failure semantics SHALL be unchanged across profiles. Profile is an evidence choice, not a bypass, public service unlock, or benchmarking measurement.

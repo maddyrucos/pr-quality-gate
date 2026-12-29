@@ -14,6 +14,7 @@ import psycopg
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
+from .review_profile import require_hosted_diff_environment
 from .saas_queue import (
     Admission,
     DeliveryConflict,
@@ -45,6 +46,7 @@ class SaaSSettings(BaseModel):
     def from_env(cls) -> "SaaSSettings":
         # Fail closed if someone tries to combine hosted ingress with the
         # legacy local execution environment. This app never imports it.
+        require_hosted_diff_environment(os.environ)
         if os.environ.get("EXECUTION_BACKEND", "unavailable") != "unavailable":
             raise ValueError("Hosted ingress does not support execution backends")
         keys = {

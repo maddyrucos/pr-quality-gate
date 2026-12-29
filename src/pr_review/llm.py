@@ -69,9 +69,13 @@ class LLMClient:
         self.redactor = redactor
         self.timeout_seconds = timeout_seconds
         self.retries = retries
-        self.security_knowledge_enabled = security_knowledge_enabled
+        self._security_knowledge_enabled = security_knowledge_enabled
         # Persist these redacted messages with the run audit, including failure attempts.
         self.history: list[dict[str, Any]] = []
+
+    @property
+    def security_knowledge_enabled(self) -> bool:
+        return self._security_knowledge_enabled
 
     async def complete(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None

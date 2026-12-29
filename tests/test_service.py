@@ -169,13 +169,16 @@ class FakeLLM:
     def __init__(self):
         self.history = [{"prompt": "Review safely", "response": "Credential " + SECRET}]
         self.calls = []
+        self.security_knowledge_enabled = False
+        self.graph_calls = []
 
     async def evaluate_intent(self, context):
         self.calls.append("intent")
         return IntentResult(appropriate=True, reason="Matches product specification")
 
-    async def review(self, kind, context):
+    async def review(self, kind, context, *, graph=None):
         self.calls.append(kind)
+        self.graph_calls.append((kind, graph))
         return ReviewResult(summary="Reviewed " + kind + " evidence")
 
     async def complete(self, messages, tools=None):
@@ -204,6 +207,7 @@ async def service(tmp_path, *, gh=None, sandbox=None, peer="127.0.0.1", **settin
 
     def factory():
         model = FakeLLM()
+        model.security_knowledge_enabled = config.review_profile.security_knowledge_enabled
         models.append(model)
         return model
 
@@ -1121,8 +1125,104 @@ async def test_original_schema_rebuild_keeps_foreign_key_evidence(tmp_path):
 async def test_default_local_llm_factory_receives_security_knowledge_opt_in(tmp_path, enabled):
     # Construct the real service factory; no outbound model/GitHub calls or code execution.
     config = Settings(shared_secret=SECRET, allowed_repositories=["org/repo"],
-                      data_dir=tmp_path, security_knowledge_enabled=enabled)
+                      data_dir=tmp_path, security_knowledge_enabled=enabled,
+                      execution_backend="trusted_local", trusted_local_acknowledge_unisolated=True,
+                      trusted_pr_authors=["trusted-user"])
     app = create_app(config, github=FakeGitHub(), sandbox=FakeSandbox())
     async with app.router.lifespan_context(app):
         model = app.state.manager.llm_factory()
         assert model.security_knowledge_enabled is enabled
+
+
+@pytest.mark.parametrize(("mode","cwe","graph"), [
+    ("diff",False,False), ("cwe",True,False), ("graph",False,True), ("hybrid",True,True)
+])
+async def test_worker_profile_routes_four_modes_with_same_required_gates(tmp_path, mode, cwe, graph):
+    if graph:
+        pytest.importorskip("tree_sitter_python")
+    class GraphSandbox(FakeSandbox):
+        def __init__(self):
+            super().__init__()
+            self.graph_count = 0
+            self.graph = type("Graph", (), {"status": lambda self: {"head": {"sha": HEAD}}})()
+
+        async def graph_navigation(self, ctx):
+            self.graph_count += 1
+            assert ctx.head_sha == HEAD
+            return self.graph
+    execution = GraphSandbox()
+    async with service(tmp_path, sandbox=execution, review_mode=mode,
+                       execution_backend="trusted_local",
+                       trusted_local_acknowledge_unisolated=True,
+                       trusted_pr_authors=["trusted-user"]) as (app, client, gh, _, models):
+        run_id = (await submit(client)).json()["run_id"]
+        row = await wait_status(app.state.store, run_id)
+        # Service returns the same gate decisions, model reviewer count and publication.
+        result = json.loads(row["result"])
+        assert result["decision"] == "pass"
+        assert {gate["gate"] for gate in result["gates"]} == {
+            "context", "intent", "syntax", "tests", "classification", "coverage", "subagents"
+        }
+        assert gh.publications and len(models) == 1
+        assert models[0].security_knowledge_enabled is cwe
+        assert {kind for kind, _ in models[0].graph_calls} == {"security","bug"}
+        assert all((value is execution.graph) == graph for _, value in models[0].graph_calls)
+        assert execution.graph_count == int(graph)
+        profile = next(e["data"] for e in await app.state.store.audit_events(run_id)
+                       if e["kind"] == "review_profile")
+        assert profile == {"mode":mode,"policy_fingerprint":app.state.manager.policy_fingerprint}
+
+
+async def test_mode_change_invalidates_cached_pass_and_creates_generation(tmp_path):
+    trusted = {"execution_backend":"trusted_local","trusted_local_acknowledge_unisolated":True,
+               "trusted_pr_authors":["trusted-user"]}
+    gh = FakeGitHub()
+    async with service(tmp_path, gh=gh, review_mode="diff", **trusted) as (app, client, _, _, _):
+        first = (await submit(client, delivery="mode-1")).json()["run_id"]
+        await wait_status(app.state.store, first)
+        fingerprint = app.state.manager.policy_fingerprint
+    async with service(tmp_path, gh=gh, review_mode="cwe", **trusted) as (app, client, _, _, models):
+        second = (await submit(client, delivery="mode-2")).json()["run_id"]
+        await wait_status(app.state.store, second)
+        assert second != first and app.state.manager.policy_fingerprint != fingerprint
+        assert gh.withdrawals and models[0].security_knowledge_enabled
+        assert (await app.state.store.get(first))["status"] == "cancelled"
+
+
+async def test_legacy_unversioned_job_cannot_gain_enhanced_profile_on_restart(tmp_path):
+    store = Store(tmp_path, Redactor([SECRET]))
+    await store.initialize()
+    old, _, _ = await store.enqueue(event(), "legacy-review-profile", "digest", 10)
+    async with service(tmp_path, review_mode="cwe", execution_backend="trusted_local",
+                       trusted_local_acknowledge_unisolated=True,
+                       trusted_pr_authors=["trusted-user"]) as (app, _, gh, _, models):
+        await wait_status(app.state.store, old["id"], "cancelled")
+        assert not gh.fetches and not models and not gh.publications
+
+
+async def test_mismatched_review_adapter_fails_closed_before_llm(tmp_path):
+    config = Settings(shared_secret=SECRET, allowed_repositories=["org/repo"], data_dir=tmp_path,
+                      review_mode="cwe", execution_backend="trusted_local",
+                      trusted_local_acknowledge_unisolated=True,
+                      trusted_pr_authors=["trusted-user"])
+    model = FakeLLM()
+    assert not model.security_knowledge_enabled
+    gh = FakeGitHub()
+    app = create_app(config, github=gh, sandbox=FakeSandbox(), llm_factory=lambda: model)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(base_url="http://agent.internal",
+                                     transport=httpx.ASGITransport(app=app, client=("127.0.0.1",12345))) as client:
+            run_id = (await submit(client)).json()["run_id"]
+            row = await wait_status(app.state.store,run_id)
+            assert json.loads(row["result"])["decision"] == "request_human_review"
+            assert not model.calls and gh.publications
+
+
+async def test_legacy_unversioned_stored_result_is_never_republished(tmp_path):
+    store = Store(tmp_path, Redactor([SECRET]))
+    await store.initialize()
+    old, _, _ = await store.enqueue(event(), "legacy-result", "digest", 10)
+    await store.update(old["id"], result=ReviewDecision(decision=Decision.PASS,gates=[]).model_dump_json())
+    async with service(tmp_path, review_mode="diff") as (app, _, gh, _, models):
+        await wait_status(app.state.store, old["id"], "cancelled")
+        assert not gh.fetches and not models and not gh.publications

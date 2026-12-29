@@ -53,6 +53,7 @@ def create_app(
     llm_factory: Callable[[], LLMClient] | None = None,
 ) -> FastAPI:
     config = settings or Settings.from_env()
+    review_profile = config.review_profile
     redactor = Redactor([config.shared_secret, config.github_private_key, *config.repository_secrets.values()])
     store = Store(config.data_dir, redactor)
 
@@ -92,7 +93,7 @@ def create_app(
                 factory = llm_factory or (
                     lambda: LLMClient(
                         lm_http, config.llm_model, redactor,
-                        security_knowledge_enabled=config.security_knowledge_enabled,
+                        security_knowledge_enabled=review_profile.security_knowledge_enabled,
                     )
                 )
                 execution: Sandbox = sandbox or UnavailableSandbox()

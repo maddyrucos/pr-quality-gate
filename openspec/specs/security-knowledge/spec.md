@@ -11,7 +11,7 @@ The local reviewer SHALL bundle exactly the ranked IDs from MITRE CWE Top 25:202
 - THEN the earlier result/checkpoint SHALL NOT be accepted as evidence under the new policy.
 
 ### Requirement: Bounded optional routing
-With operator `SECURITY_KNOWLEDGE_ENABLED=true`, the security reviewer SHALL route at most five trusted reference cards by fixed source and path cues from its existing model-visible pinned scope. It SHALL inspect additions and removals (bounded before/after fallback when no patch exists), respect scan bounds and exclusions, and consider rename paths. It SHALL NOT route on title, body, discussion, labels or untrusted instructions. No additional inference, tool call, repository execution or network retrieval SHALL be involved.
+With operator profile `REVIEW_MODE=cwe` or `hybrid` (or equivalent validated legacy flags), the security reviewer SHALL route at most five trusted reference cards by fixed source and path cues from its existing model-visible pinned scope. It SHALL inspect additions and removals (bounded before/after fallback when no patch exists), respect scan bounds and exclusions, and consider rename paths. It SHALL NOT route on title, body, discussion, labels or untrusted instructions. No additional inference, tool call, repository execution or network retrieval SHALL be involved.
 
 #### Scenario: Removed authorization and safe SQL
 - GIVEN a removed identity guard and a bound SQL statement in the pinned review scope

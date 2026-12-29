@@ -127,7 +127,8 @@ Python-зависимости целевого проекта должны бы�
 | Авторизация | `AGENT_SHARED_SECRET` (≥32 символов), `AGENT_ALLOWED_REPOSITORIES`, `AGENT_ALLOWED_NETWORKS` |
 | Сервер | `AGENT_DATA_DIR`, `AGENT_PUBLIC_URL`, `AGENT_MAX_BODY_BYTES`, `AGENT_MAX_QUEUE`, `AGENT_REQUESTS_PER_MINUTE`, `AGENT_JOB_WORKERS`, `AGENT_JOB_TIMEOUT_SECONDS`, `AGENT_MAX_ATTEMPTS` |
 | Модель | `LLM_BASE_URL`, `LLM_MODEL` |
-| Экспериментальные CWE-карточки | `SECURITY_KNOWLEDGE_ENABLED=false` (локально) |
+| Профиль ревью | `REVIEW_MODE=diff` (или из старых флагов): `diff`, `cwe`, `graph`, `hybrid`, расширенные режимы только trusted-local. [Миграция](docs/review-mode.ru.md). |
+| Устаревшие флаги | `SECURITY_KNOWLEDGE_ENABLED`, `CODE_GRAPH_ENABLED`; явные противоречия профилю запрещены. |
 | GitHub | `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY` или `GITHUB_APP_PRIVATE_KEY_BASE64`, `GITHUB_API_URL` |
 | Политика | `COVERAGE_REQUIRED`, `MINIMUM_DIFF_COVERAGE` |
 | Локальное выполнение | `EXECUTION_BACKEND`, `TRUSTED_PR_AUTHORS`, `LOCAL_PYTHON`, `LOCAL_EXECUTION_PATH`, `LOCAL_TIMEOUT_SECONDS`, `LOCAL_MEMORY_MB`, `LOCAL_TYPESCRIPT_MODULE`, `LOCAL_NODE_BIN`, `LOCAL_GOFMT_BIN` |
@@ -213,7 +214,7 @@ API аудита по умолчанию отключён (`AGENT_AUDIT_EXPORT=f
 
 ## Экспериментальная база знаний security review
 
-Для доверенного локального агента: `SECURITY_KNOWLEDGE_ENABLED=true` позволяет дополнять обычный security review до пяти релевантных защитных карточек из MITRE CWE Top 25:2026 (с явными соответствиями OWASP Top 10:2025). Подбор детерминирован по закреплённому diff, дополнительных LLM-вызовов нет. По умолчанию выключено, hosted SaaS не меняется, совпадение не является finding или доказательством безопасности. [Архитектура, критика и план проверки (RU)](docs/security-knowledge.ru.md) ([EN](docs/security-knowledge.md)).
+Для доверенного локального агента: `REVIEW_MODE=cwe` (или `hybrid` вместе с графом) позволяет дополнять обычный security review до пяти релевантных защитных карточек из MITRE CWE Top 25:2026 (с явными соответствиями OWASP Top 10:2025). Подбор детерминирован по закреплённому diff, сама CWE-функция не требует дополнительных LLM-вызовов. По умолчанию выключено, hosted SaaS не поддерживает расширенные профили, совпадение не является finding или доказательством безопасности. [Архитектура, критика и план проверки (RU)](docs/security-knowledge.ru.md) ([EN](docs/security-knowledge.md)).
 
 ### Экспериментальное ревью с графом
 

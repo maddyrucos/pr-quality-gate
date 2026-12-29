@@ -27,6 +27,7 @@ from .models import (
     TestPlan,
     Weakening,
 )
+from .review_profile import ReviewProfile, mode_from_flags
 from .sandbox import Sandbox, SandboxError
 
 Audit = Callable[[str, Any], Awaitable[None]]
@@ -102,11 +103,16 @@ class ReviewAgent:
         audit: Audit,
         *,
         coverage_required: bool = False,
-        code_graph_enabled: bool = False,
+        code_graph_enabled: bool | None = None,
+        review_profile: ReviewProfile | None = None,
         minimum_diff_coverage: float = 80,
     ) -> None:
         self.context, self.sandbox, self.llm, self.audit = context, sandbox, llm, audit
-        self.code_graph_enabled = code_graph_enabled
+        self._review_profile = review_profile
+        if (review_profile is not None and code_graph_enabled is not None
+                and code_graph_enabled != review_profile.code_graph_enabled):
+            raise ValueError("Inconsistent review profile")
+        self._legacy_graph_enabled = bool(code_graph_enabled)
         self.graph_navigation: GraphNavigation | None = None
         self.review_context = context.model_review_context()
         self.coverage_required, self.minimum_diff_coverage = (
@@ -124,6 +130,20 @@ class ReviewAgent:
         self.finished = False
         self.cache: dict[str, Any] = {}
         self.registry = self._registry()
+
+    @property
+    def code_graph_enabled(self) -> bool:
+        if self._review_profile is not None:
+            return self._review_profile.code_graph_enabled
+        return self._legacy_graph_enabled
+
+    @code_graph_enabled.setter
+    def code_graph_enabled(self, value: bool) -> None:
+        # Legacy direct agent adapters remain usable. Worker-bound profiles
+        # cannot have their evidence mode changed after construction.
+        if self._review_profile is not None:
+            raise AttributeError("Worker review profile is immutable")
+        self._legacy_graph_enabled = value
 
     def decision(self) -> ReviewDecision:
         artifacts = [a for result in self.tests for a in result.artifacts]
@@ -320,10 +340,16 @@ class ReviewAgent:
 
     async def run(self) -> ReviewDecision:
         try:
+            mode = mode_from_flags(
+                bool(getattr(self.llm, "security_knowledge_enabled", False)), self.code_graph_enabled
+            )
+            if self._review_profile is not None and mode != self._review_profile.mode:
+                raise ToolError("Review profile does not match configured reviewer")
             await self.audit(
                 "policy",
                 {
                     "version": "0.1.0",
+                    "review_mode": mode,
                     "max_steps": self.MAX_STEPS,
                     "coverage_required": self.coverage_required,
                     "minimum_diff_coverage": self.minimum_diff_coverage,
