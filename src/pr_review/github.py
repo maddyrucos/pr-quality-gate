@@ -343,8 +343,10 @@ class GitHubClient:
         except UnicodeDecodeError:
             return "", True
 
-    async def export_snapshot(self, context: PRContext) -> RepositorySnapshot:
-        """Export every regular file at the reviewed head, including unchanged files.
+    async def export_snapshot(self, context: PRContext, *, preimage: bool = False) -> RepositorySnapshot:
+        """Export every regular file at the head or exact model-review preimage.
+
+        The snapshot head_sha field names the selected revision, not the live PR head.
 
         The snapshot contains data only, with no installation token or API URLs.
         Git blob identities are verified before transfer. Symlinks, submodules,
@@ -377,10 +379,11 @@ class GitHubClient:
                 )
 
         await verify_current()
+        revision = _sha(context.review_base_sha or context.merge_base_sha) if preimage else head
         token = await self._token(repository)
         tree = await self._request(
             "GET",
-            f"/repos/{repository}/git/trees/{head}",
+            f"/repos/{repository}/git/trees/{revision}",
             token,
             params={"recursive": "1"},
         )
@@ -472,7 +475,7 @@ class GitHubClient:
         await verify_current()
         return RepositorySnapshot(
             repository=repository,
-            head_sha=head,
+            head_sha=revision,
             files=files,
             digest=snapshot_digest(files),
         )

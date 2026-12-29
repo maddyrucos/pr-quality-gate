@@ -28,6 +28,7 @@ class Settings(StrictModel):
     llm_model: str = "Gemma-4-E4B"
     review_policy_revision: str = "1"
     security_knowledge_enabled: bool = False
+    code_graph_enabled: bool = False
     github_app_id: str = ""
     github_private_key: str = ""
     github_api_url: str = "https://api.github.com"
@@ -66,6 +67,8 @@ class Settings(StrictModel):
             or (len(allowed) > 1 and set(self.repository_secrets) != allowed)
         ):
             raise ValueError("Multiple repositories require distinct per-repository secrets")
+        if self.code_graph_enabled and self.execution_backend != "trusted_local":
+            raise ValueError("Graph review requires trusted_local execution")
         if self.execution_backend == "trusted_local":
             if not self.trusted_local_acknowledge_unisolated:
                 raise ValueError("Trusted host execution requires explicit unisolated execution acknowledgement")
@@ -109,6 +112,7 @@ class Settings(StrictModel):
             "llm_model": "LLM_MODEL",
             "review_policy_revision": "REVIEW_POLICY_REVISION",
             "security_knowledge_enabled": "SECURITY_KNOWLEDGE_ENABLED",
+            "code_graph_enabled": "CODE_GRAPH_ENABLED",
             "github_app_id": "GITHUB_APP_ID",
             "github_api_url": "GITHUB_API_URL",
             "public_url": "AGENT_PUBLIC_URL",

@@ -21,13 +21,14 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
 
+from .code_graph import GraphNavigation
 from .execution_models import RepositorySnapshot, snapshot_digest
 from .models import CheckResult, CoverageResult, PRContext, run_key
 from .sandbox import SandboxError
 
 
 class SnapshotProvider(Protocol):
-    async def export_snapshot(self, context: PRContext) -> RepositorySnapshot: ...
+    async def export_snapshot(self, context: PRContext, *, preimage: bool = False) -> RepositorySnapshot: ...
 
 
 class TrustedLocalExecution:
@@ -96,6 +97,17 @@ class TrustedLocalExecution:
             self.snapshots[identity] = snapshot
             self.digests[identity] = snapshot.digest
         return identity, self.snapshots[identity]
+
+    async def graph_navigation(self, context: PRContext) -> GraphNavigation:
+        _, head = await self._snapshot(context)
+        base = await self.provider.export_snapshot(context, preimage=True)
+        if (
+            base.repository != context.repository
+            or base.head_sha != (context.review_base_sha or context.merge_base_sha)
+            or base.digest != await asyncio.to_thread(snapshot_digest, base.files)
+        ):
+            raise SandboxError("Graph preimage identity/digest mismatch")
+        return await asyncio.to_thread(GraphNavigation, base, head)
 
     def _materialize(self, snapshot: RepositorySnapshot) -> Path:
         self.workspace.mkdir(parents=True, mode=0o700, exist_ok=True)

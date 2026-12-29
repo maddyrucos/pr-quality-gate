@@ -476,7 +476,7 @@ class SnapshotGitHub(FakeGitHub):
                 )
         if "/git/trees/" in path:
             self.requests.append(request)
-            assert path.endswith(HEAD)
+            assert path.endswith(getattr(self, "expected_tree_revision", HEAD))
             entries: dict[str, dict[str, Any]] = {}
             for name, (raw, mode) in self.snapshot_files.items():
                 parts = name.split("/")
@@ -904,3 +904,16 @@ async def test_exact_owned_pass_withdrawal_does_not_touch_newer_or_foreign_check
         await github.publish("next", revised, decision())
         await github.withdraw_pass(REPO, 1, HEAD, BASE, fingerprint)
         assert fake.checks[0]["conclusion"] == "success"
+
+
+async def test_graph_snapshot_uses_exact_incremental_preimage(private_key: str) -> None:
+    fake = SnapshotGitHub()
+    fake.expected_tree_revision = "d" * 40
+    ctx = context().model_copy(update={"review_base_sha": "d" * 40})
+    async with httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(fake)
+    ) as client:
+        snapshot = await GitHubClient("123", private_key, client).export_snapshot(ctx, preimage=True)
+    assert snapshot.head_sha == "d" * 40
+    assert any("/git/trees/" + "d" * 40 in request.url.path for request in fake.requests)
+    assert fake.pr_reads == 2
